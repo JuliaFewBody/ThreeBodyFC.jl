@@ -6,6 +6,8 @@ type: software
 authors:
   - family-names: Mitsui
     given-names: Satoshi
+  - family-names: Ohno
+    given-names: Shuhei
 version: 0.1.0
 doi: 10.5281/zenodo.24542861
 license: MIT

@@ -1,6 +1,6 @@
 name = "ThreeBodyFC"
 uuid = "1869996a-39bd-4d03-8762-515c9d8689da"
-authors = ["Satoshi Mitsui"]
+authors = ["Satoshi Mitsui", "Shuhei Ohno"]
 version = "0.1.0"
 
 [deps]
