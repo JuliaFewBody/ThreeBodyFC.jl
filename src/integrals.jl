@@ -19,6 +19,7 @@ module Integrals
 
 using MultiFloats
 using Printf
+using WideFloats: WideFloats, WideFloat, WideVec, WideVector, groups, loadgroup, storegroup!
 using HighPrecisionLinearAlgebra: mpfr_powi!, mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_mul_2si!, mpfr_set!, mpfr_ptr, PackedMatrix
 using HighPrecisionLinearAlgebra: _el, free!
 
@@ -55,8 +56,9 @@ Kernels by the trapezoidal rule in s = ln t. The integrand is positive (no cance
 s ∈ ±(b ln 2 + 35) (truncation below 2^{−b} e^{−20}). The margin 100 in h covers the prefactor of the discretization error
 (about 2^{m−1} h^{−(m−1)} for a pole of order m). The discretization error is estimated per kernel and the step refined if
 needed (`kernels` halves it; the assembly prefetch refines by quarter octaves). `cut` drops nodes below e^{−cut} of the peak;
-the peak and the kept range are found with Float64 shadows and only that range is computed in `Q` (the log of the integrand
-is concave in s, so the kept nodes form one interval). One table per (ρu, ρv, ρw, c_w) is shared.
+the peak and the kept range are found with Float64 shadows and only that range is computed (the log of the integrand
+is concave in s, so the kept nodes form one interval). Except for BigFloat, tables and sums use a `WideFloat` with at least 45
+bits more than `Q`, eight nodes at a time. One table per (ρu, ρv, ρw, c_w) is shared.
 """
 struct KernelQuadrature{Q} <: KernelEngine
     h::Float64
@@ -88,12 +90,26 @@ describe(io::IO, e::KernelQuadrature{Q}) where {Q} =
     @printf(io, "kernel=quadrature Q=%s h=%.6g s=[%.1f,%.1f] cut=%.1f tol=e^%.0f maxlevel=%d\n",
             Q, e.h, e.slo, e.shi, e.cut, e.logtol, e.maxlevel)
 
-struct _KQTable{Q}
-    h::Float64      # step (s_i = slo + (i−1)h exactly in Q)
-    s::Vector{Q}; lnu::Vector{Q}; lnv::Vector{Q}; lnw::Vector{Q}
+struct _KQTable{Q,V<:AbstractVector}     # V: Vector{BigFloat}, or WideVector for the other types (`_kq_vector`)
+    h::Float64      # step (s_i = slo + (i−1)h exactly)
+    s::V; lnu::V; lnv::V; lnw::V
     s64::Vector{Float64}; lnu64::Vector{Float64}; lnv64::Vector{Float64}; lnw64::Vector{Float64}
     # BigFloat only: t and 1/(ρu+t), 1/(ρv+t), 1/(ρw+c_w t) (the integrand is built from products of powers; exp in MPFR allocates and is 54× slower)
-    t::Vector{Q}; iu::Vector{Q}; iv::Vector{Q}; iw::Vector{Q}
+    t::V; iu::V; iv::V; iw::V
+end
+_kq_vector(::Type{BigFloat}) = Vector{BigFloat}
+_kq_vector(::Type{Float64}) = WideVector{3}
+_kq_vector(::Type{MultiFloat{Float64,N}}) where {N} = WideVector{N + 2}
+_kq_tabletype(::Type{Q}) where {Q} = _KQTable{Q,_kq_vector(Q)}
+
+"A value of the extended type as a WideFloat (exact), and back."
+_towide(::Type{W}, x::MultiFloat) where {W<:WideFloat} = sum(W, x._limbs)
+_towide(::Type{W}, x::Real) where {W<:WideFloat} = W(x)
+_fromwide(::Type{Float64}, a::WideFloat) = Float64(a)
+function _fromwide(::Type{Q}, a::WideFloat) where {N,Q<:MultiFloat{Float64,N}}
+    q = zero(Q)
+    for _ in 1:N; x = Float64(a); q += x; a -= x; end
+    q
 end
 
 # One table per (ρu, ρv, ρw, c_w, step level). Other tasks wanting the same table wait for it to be built (building it
@@ -108,7 +124,7 @@ function _kq_table(e::KernelQuadrature{Q}, ρu, ρv, ρw, cw, level::Int=0, cu=1
         e.building[key] = Threads.Event()
         (nothing, nothing)
     end
-    tb === nothing || return tb::_KQTable{Q}
+    tb === nothing || return tb::_kq_tabletype(Q)
     if ev !== nothing
         wait(ev)
         return _kq_table(e, ρu, ρv, ρw, cw, level, cu)
@@ -120,27 +136,41 @@ function _kq_table(e::KernelQuadrature{Q}, ρu, ρv, ρw, cw, level::Int=0, cu=1
         ev = lock(() -> pop!(e.building, key), e.lock)
         notify(ev)
     end
-    tb::_KQTable{Q}
+    tb::_kq_tabletype(Q)
 end
 
-# node values are built by all threads (thousands of BigFloat exp, log and inverses per table)
-function _kq_build(e::KernelQuadrature{Q}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q=one(Q)) where {Q}
+# node values are built by all threads (thousands of exp and log per table)
+function _kq_build(e::KernelQuadrature{BigFloat}, ρu::BigFloat, ρv::BigFloat, ρw::BigFloat, cw::BigFloat, h::Float64, cu::BigFloat=one(BigFloat))
     u1 = isone(cu)
     n = round(Int, (e.shi - e.slo) / h) + 1
-    s, t, lnu, lnv, lnw = (Vector{Q}(undef, n) for _ in 1:5)
-    big = Q === BigFloat
-    iu, iv, iw = big ? (Vector{Q}(undef, n), Vector{Q}(undef, n), Vector{Q}(undef, n)) : (Q[], Q[], Q[])
-    chunks = Iterators.partition(1:n, cld(n, 4Threads.nthreads()))
-    @sync for c in chunks
+    s, t, lnu, lnv, lnw, iu, iv, iw = (Vector{BigFloat}(undef, n) for _ in 1:8)
+    @sync for c in Iterators.partition(1:n, cld(n, 4Threads.nthreads()))
         Threads.@spawn for i in c
-            si = Q(e.slo) + (i - 1) * Q(h); ti = exp(si)
+            si = BigFloat(e.slo) + (i - 1) * BigFloat(h); ti = exp(si)
             u, v, w = u1 ? ρu + ti : ρu + cu * ti, ρv + ti, ρw + cw * ti
             s[i] = si; t[i] = ti; lnu[i] = log(u); lnv[i] = log(v); lnw[i] = log(w)
-            big && (iu[i] = inv(u); iv[i] = inv(v); iw[i] = inv(w))
+            iu[i] = inv(u); iv[i] = inv(v); iw[i] = inv(w)
         end
     end
-    _KQTable{Q}(h, s, lnu, lnv, lnw, Float64.(s), Float64.(lnu), Float64.(lnv), Float64.(lnw),
-                big ? t : Q[], iu, iv, iw)
+    _KQTable{BigFloat,Vector{BigFloat}}(h, s, lnu, lnv, lnw, Float64.(s), Float64.(lnu), Float64.(lnv), Float64.(lnw), t, iu, iv, iw)
+end
+function _kq_build(e::KernelQuadrature{Q}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q=one(Q)) where {Q}
+    V = _kq_vector(Q); W = eltype(V)
+    n = 8cld(round(Int, (e.shi - e.slo) / h) + 1, 8)        # whole groups of eight, so that every number in the tables is a node
+    s, lnu, lnv, lnw = (V(undef, n) for _ in 1:4)
+    s64, lnu64, lnv64, lnw64 = (Vector{Float64}(undef, n) for _ in 1:4)
+    pu, pv, pw, ku, kw = map(x -> WideVec(_towide(W, x)), (ρu, ρv, ρw, cu, cw))
+    @sync for c in Iterators.partition(1:groups(s), cld(groups(s), 4Threads.nthreads()))
+        Threads.@spawn for g in c
+            i0 = 8(g - 1)
+            for i in i0+1:i0+8; s[i] = W(e.slo) + (i - 1) * W(h); end
+            t = exp(loadgroup(s, g))
+            storegroup!(lnu, log(pu + ku * t), g); storegroup!(lnv, log(pv + t), g); storegroup!(lnw, log(pw + kw * t), g)
+            for i in i0+1:i0+8; s64[i] = s[i]; lnu64[i] = lnu[i]; lnv64[i] = lnv[i]; lnw64[i] = lnw[i]; end
+        end
+    end
+    z = V(undef, 0)
+    _KQTable{Q,V}(h, s, lnu, lnv, lnw, s64, lnu64, lnv64, lnw64, z, z, z, z)
 end
 
 # peak Emax (Float64), the interval lo:hi of nodes within e^{−cut} of it, and the peak node imax.
@@ -176,15 +206,20 @@ function _kq_range(tb::_KQTable, k1::Int, Nu::Int, Nv::Int, Nw::Int, cut::Float6
     (Emax, lo, hi, imax)
 end
 
-function _kq_sum(tb::_KQTable{Q}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {Q}
-    a0 = zero(Q); a1 = zero(Q); a2 = zero(Q); ev = zero(Q); Em = Q(Emax)
-    @inbounds for i in lo:hi
-        f = exp(k1 * tb.s[i] - Nu * tb.lnu[i] - Nv * tb.lnv[i] - Nw * tb.lnw[i] - Em)
-        fs = f * tb.s[i]
-        a0 += f; a1 += fs; a2 += fs * tb.s[i]
-        iseven(i) && (ev += f)
+# eight nodes at a time; node i is number l of group g with i = 8(g − 1) + l, so the even nodes are l = 2, 4, 6, 8
+function _kq_sum(tb::_KQTable{Q,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {Q,D}
+    W = WideFloat{D}; z = WideVec(zero(W)); a0 = a1 = a2 = z
+    k, nu, nv, nw, em = WideVec(W(k1)), WideVec(W(Nu)), WideVec(W(Nv)), WideVec(W(Nw)), WideVec(W(Emax))
+    for g in cld(lo, 8):cld(hi, 8)
+        s = loadgroup(tb.s, g)
+        f = exp(k * s - nu * loadgroup(tb.lnu, g) - nv * loadgroup(tb.lnv, g) - nw * loadgroup(tb.lnw, g) - em)
+        i0 = 8(g - 1)
+        (lo <= i0 + 1 && i0 + 8 <= hi) || (f = ifelse(ntuple(l -> lo <= i0 + l <= hi, Val(8)), f, z))
+        fs = f * s
+        a0 += f; a1 += fs; a2 += fs * s
     end
-    (a0, a1, a2, ev)
+    ev = (a0[2] + a0[4]) + (a0[6] + a0[8])
+    (_fromwide(Q, sum(a0)), _fromwide(Q, sum(a1)), _fromwide(Q, sum(a2)), _fromwide(Q, ev))
 end
 
 # BigFloat builds the integrand as products of powers f = [t^{κ+1} (ρu+t)^{−Nu}] · [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}] (exp in MPFR
@@ -1596,5 +1631,8 @@ function _ang_eps!(ec::ElementCache{T}, ctx::IntegralContext{T}, r::Int, P::Int,
 end
 
 include("gaussr.jl")          # element integrals with the r₁₂ Gaussian
+
+# compile the default engine while the package is precompiled (about 15 s at the first call otherwise)
+ccall(:jl_generating_output, Cint, ()) == 1 && kernels(KernelQuadrature(), Float64x4, 0, 1, 1, 1, map(Float64x4, (1, 1, 2, 2))...)
 
 end # module Integrals
