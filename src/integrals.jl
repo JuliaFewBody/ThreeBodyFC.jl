@@ -541,11 +541,12 @@ struct SharedStore{K,V}
     cap::Int
     waited_ns::Threads.Atomic{Int}    # total time spent waiting for other tasks (diagnostic)
     hold::Threads.Atomic{Bool}        # while true, do not empty beyond cap
+    excl::ReentrantLock               # held by one element computation at a time (it reads the store without locks after the prefetch)
 end
 SharedStore{K,V}(; nshards::Int=256, cap::Int=20_000_000) where {K,V} =
     SharedStore{K,V}([Dict{K,V}() for _ in 1:nshards], [Dict{K,Threads.Event}() for _ in 1:nshards],
                      [Threads.SpinLock() for _ in 1:nshards], Threads.Atomic{Int}(0), cap, Threads.Atomic{Int}(0),
-                     Threads.Atomic{Bool}(false))
+                     Threads.Atomic{Bool}(false), ReentrantLock())
 const KernelStore{T} = SharedStore{NTuple{7,Int},NTuple{3,T}}
 const ElementStore{T} = SharedStore{NTuple{8,Int},T}
 

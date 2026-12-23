@@ -20,6 +20,31 @@ const T = Float64x4
 # equal up to rounding (the out-of-core Cholesky is right-looking, the one in RAM left-looking)
 near_E(x, y) = all(abs.(x .- y) .<= 1e-60 .* abs.(x))
 
+# Kernels from a table: the assembly then spends its time in the shared stores, so races between tasks show up within a second.
+struct TableEngine{T} <: ThreeBodyFC.Integrals.KernelEngine; d::Dict{NTuple{7,Float64},NTuple{3,T}}; end
+ThreeBodyFC.Integrals.kernels(e::TableEngine{T}, ::Type{T}, κ, a, b, c, u, v, w, r...) where {T} = e.d[(κ, a, b, c, Float64(u), Float64(v), Float64(w))]
+@ts "assemblies on one context from several tasks give the serial elements" begin
+    I = ThreeBodyFC.Integrals; m = Ref{Any}()
+    run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)), binary_exponents(ExponentSets([2.0, 1.4, 1.0], [2.0, 1.4, 1.0], [0.0, 0.6, 1.0]));
+           stages=1:1, L=1, symmetry=Exchange(1), io=devnull, on_matrices=(x -> (m[] = x; nothing)))
+    hd, c0, es, basis = m[].hd, m[].ctx, m[].es, m[].basis
+    flat(st) = Dict(k => v for s in st.shards for (k, v) in s)
+    clear!(c) = (I._clear!(c.store); I._clear!(c.elems))
+    clear!(c0); foreach(b -> assemble(hd, c0, es, [b]; ntasks=1), basis)
+    ref, kern = flat(c0.elems), flat(c0.store)
+    eng = TableEngine(Dict((Float64.(k[1:4])..., reinterpret.(Float64, k[5:7])...) => v for (k, v) in kern))
+    ctx = IntegralContext{T,typeof(eng)}(eng, (getfield(c0, i) for i in 2:nfields(c0))...)
+    bad = 0
+    for _ in 1:200
+        clear!(ctx)
+        Threads.@threads for b in basis; assemble(hd, ctx, es, [b]; ntasks=1); end
+        bad += flat(ctx.elems) != ref
+    end
+    @test bad == 0
+    clear!(ctx); ThreeBodyFC._magnitude_probe(hd, ctx, es, basis, Threads.nthreads())
+    @test all(ref[k] === v for (k, v) in flat(ctx.elems))
+end
+
 @ts "element integral identity σ = r₁ + r₂" begin
     ctx = IntegralContext(T, KernelQuadrature(), LogVariable())
     ec = ElementCache{T}()

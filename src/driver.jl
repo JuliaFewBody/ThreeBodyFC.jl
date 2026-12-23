@@ -538,10 +538,11 @@ function _magnitude_probe(hd, ctx, es, basis::Vector{Key}, ntasks::Int)
         end
     end
     cand = sort!(collect(cand))
-    # only diagonals are needed, so assemble one function at a time in parallel
+    # Only diagonals are needed, so assemble one function at a time, each with `ntasks` tasks. Assemblies sharing `ctx` must not
+    # run concurrently: elements read the kernel store without locks.
     out = Vector{NTuple{3,Float64}}(undef, length(cand))
-    Threads.@threads for c in eachindex(cand)
-        H, S = assemble(hd, ctx, es, basis[[cand[c]]]; ntasks=1)
+    for c in eachindex(cand)
+        H, S = assemble(hd, ctx, es, basis[[cand[c]]]; ntasks=ntasks)
         h, s_ = H[1, 1], S[1, 1]
         out[c] = (isfinite(s_) && isfinite(h) && !iszero(s_)) ?
                  (log10(abs(Float64(s_))), iszero(h) ? NaN : log10(abs(Float64(h))), 0.0) : (NaN, NaN, 1.0)

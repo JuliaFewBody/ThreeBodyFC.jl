@@ -260,19 +260,21 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
         return ElementTable{T}(idx, NTuple{8,Int}[], vals, sofs, hterms)
     end
     next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:ntasks
-        Threads.@spawn begin
-            local ec = ElementCache{T}()
-            while (i = Threads.atomic_add!(next, 1)) <= length(keys)
-                local k = keys[i]
-                local v = zero(T)
-                local gt = iszero(reinterpret(Float64, k[9])) ? nothing : gtab[(k[6], k[8], k[9])]
-                for ((p, q, s), w) in W[(k[10], k[11])]
-                    v += w * (gt === nothing ?
-                              _element_from_key!(ec, ctx, (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])) :
-                              element_gauss(gt, ctx.binom, k[1] + p, k[2] + q, k[3] + s, k[4]))
+    lock(ctx.store.excl) do      # writes to the kernel store: not while another assembly reads it without locks
+        @sync for _ in 1:ntasks
+            Threads.@spawn begin
+                local ec = ElementCache{T}()
+                while (i = Threads.atomic_add!(next, 1)) <= length(keys)
+                    local k = keys[i]
+                    local v = zero(T)
+                    local gt = iszero(reinterpret(Float64, k[9])) ? nothing : gtab[(k[6], k[8], k[9])]
+                    for ((p, q, s), w) in W[(k[10], k[11])]
+                        v += w * (gt === nothing ?
+                                  _element_from_key!(ec, ctx, (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])) :
+                                  element_gauss(gt, ctx.binom, k[1] + p, k[2] + q, k[3] + s, k[4]))
+                    end
+                    vals[i] = v
                 end
-                vals[i] = v
             end
         end
     end
@@ -286,8 +288,14 @@ function _element_from_key!(ec::ElementCache{T}, ctx::IntegralContext{T}, key::N
     ctx.split ? element_split!(ec, ctx, A, B, C, D, code >> 2, code & 3, a, b, c) : element!(ec, ctx, A, B, C, D, code, a, b, c)
 end
 
-"Fill the values of the table: for elements not in memory, compute the needed kernels first in parallel (`prefetch`), then the elements in parallel, heaviest first."
-function _compute_elements!(tab::ElementTable{T}, ctx::IntegralContext{T}, ntasks::Int, cache_cap::Int; prefetch::Bool=true) where {T}
+"""
+Fill the values of the table: for elements not in memory, compute the needed kernels first in parallel (`prefetch`), then the
+elements in parallel, heaviest first. After the prefetch the elements read the kernel store without locks, so nothing else may
+write to it: concurrent calls on the same context take turns (`store.excl`).
+"""
+_compute_elements!(tab::ElementTable, ctx::IntegralContext, ntasks::Int, cache_cap::Int; prefetch::Bool=true) =
+    lock(() -> _compute_elements_excl!(tab, ctx, ntasks, cache_cap; prefetch=prefetch), ctx.store.excl)
+function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, ntasks::Int, cache_cap::Int; prefetch::Bool=true) where {T}
     nE = length(tab.keys)
     missing_ = [Int[] for _ in 1:ntasks]
     @sync for (t, c) in enumerate(Iterators.partition(1:nE, cld(nE, ntasks)))
