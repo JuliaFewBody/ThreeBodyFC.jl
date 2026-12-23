@@ -111,7 +111,7 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   the working precision, the near dependence will exhaust the working precision at the next stage.
 - `auto_precision = true`: instead of warning, re-solve the remaining stages in BigFloat (bits extrapolated from λmin; kernels
   in BigFloat too). The working precision does not change the result, so this is automatic. Bits are capped at `max_bits`
-  (1024 by default); a stage that fails at the cap stops the run (the dense fallback runs only up to `dense_max`).
+  (1024 by default); a stage that fails at the cap stops the run.
 - `jump_ratio`: if E suddenly drops by more than this multiple of the previous decrease, a spurious eigenvalue is suspected
   and the stage is re-solved once with twice the bits; if that gives the same, the run stops.
 - `max_mem_gb`: stages whose matrices (about `_MEM_FACTOR` = 2.2 × M² elements) would exceed it are not assembled.
@@ -119,7 +119,7 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
 - `E0`, `dE0`: upper bound of the first stage's eigenvalue (e.g. the previous E) and its decrease; with them the first stage
   already uses inverse iteration on H − σS (later stages use the previous E automatically).
 - `nstates = k`: the lowest k states of the symmetry (excited states by lifted inverse iteration, `solve_excited`;
-  `r.states`, `r.errors`). The first stage without previous energies uses the dense eigendecomposition; without `E0`,
+  `r.states`, `r.errors`). The first stage without previous energies starts from Float64 eigenvalues of L⁻¹HL⁻ᵀ; without `E0`,
   lower stages are solved as warm-up (not in the results).
 - `spill = :auto` (packed matrices only): per stage, the first storage whose estimate fits `max_mem_gb`: `:none` (all in RAM),
   `:H`, `:HS` (H, or H and S, in memory-mapped files in `spill_dir`, deleted on creation), `:HSL` (the Cholesky storage too, factored out of
@@ -150,7 +150,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 normalize::Bool=true, reference=nothing, io::IO=stdout, ndigits::Int=21,
                 ntasks::Int=Threads.nthreads(), outdir=nothing, checkpoint::Bool=outdir !== nothing,
                 resume::Bool=true, save_wavefunction::Bool=outdir !== nothing, progress::Real=0,
-                drop_exact::Bool=true, auto_precision::Bool=true, skip_fallback::Bool=false, max_bits::Int=1024, max_mem_gb::Real=_default_mem_gb(),
+                drop_exact::Bool=true, auto_precision::Bool=true, max_bits::Int=1024, max_mem_gb::Real=_default_mem_gb(),
                 jump_ratio::Real=100,
                 E0=nothing, dE0=nothing,
                 packed::Union{Nothing,Bool}=nothing, nstates::Int=1, context=nothing, threshold=:auto, L::Int=0,
@@ -225,7 +225,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     fac = nothing; fackeys = Key[]  # factor of H − σS of the previous stage (L, σ, reused) and its basis
     ddnote = Ref(false)             # printed the dedup hint
     # Excited states without previous energies: solve lower stages first as warm-up (otherwise the first requested stage
-    # starts from the dense canonical_roots). Only the starting point of the iteration changes, so this is automatic.
+    # starts from P = L⁻¹HL⁻ᵀ, two extra M³ solves). Only the starting point of the iteration changes, so this is automatic.
     warm = (nstates > 1 && E0 === nothing && _retry_stage == 0) ? [m for m in _stage_range(stages) if 1 <= m < minimum(stages)] : Int[]
     # Re-solve the remaining stages `rest` in BigFloat with `bits` bits (kernels in BigFloat). `retry` is the stage that hit the wall.
     function _rerun(rest, bits, retry)
@@ -358,11 +358,8 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         end
         _release!(size(S, 1))                     # release assembly scratch before solving
         t1 = time(); c1 = cputime()
-        # If the precision can still be raised, a failed Cholesky path does not run the fallback (its result would be discarded).
         curbits = _bits(T)
         canraise = auto_precision && drop_exact && curbits < max_bits
-        # skip_fallback: the caller (auto_exponents candidate evaluation) discards non-Cholesky results and re-solves itself
-        skipfb = (canraise || skip_fallback) && solver isa CholeskyInverseIteration
         # Carry the factor to the next stage (packed, no projection, ground state only, more stages to come).
         # dedup = true drops some previous keys at the next stage, so the leading block would differ: print a hint once instead.
         dd = rule isa FCRule && rule.dedup && rule.collect === :monomial
@@ -376,12 +373,12 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         fac !== nothing && C !== nothing && (fac = nothing)
         okw = solver isa CholeskyInverseIteration ? (; ooc=ooc, reuse=fac, keep=kp) : (;)
         fac = nothing; fackeys = Key[]
-        sol = skipfb ? solve(solver, H, S; σ0=Eprev, δ0=dEprev, nofallback=true, okw...) : solve(solver, H, S; σ0=Eprev, δ0=dEprev, okw...)
+        sol = solve(solver, H, S; σ0=Eprev, δ0=dEprev, okw...)
         okw = (;)                                 # drop the reference to the previous factor
         sol.method === :cholesky_failed && println(io, "stage n=$n: Cholesky path failed (", sol.note, "); ",
-                                                   canraise ? "raising the precision instead of the fallback" : "precision cap max_bits=$max_bits")
+                                                   canraise ? "raising the precision" : "precision cap max_bits=$max_bits")
         # Unusual drop: variational energies decrease nearly geometrically. A drop of more than jump_ratio times the previous
-        # decrease suggests a spurious eigenvalue (fallback results included).
+        # decrease suggests a spurious eigenvalue.
         jump = (isfinite(sol.E) && Eprev !== nothing && dEprev !== nothing && dEprev > 0) ?
                Float64(Eprev - sol.E) / dEprev : NaN
         suspicious = jump > jump_ratio
@@ -390,19 +387,21 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         sols = Solution{T}[sol]; tst = [t2 - t1]
         # if the ground state hit the precision wall, this stage is re-solved, so excited states are skipped
         chol = solver isa CholeskyInverseIteration
-        if nstates > 1 && !((auto_precision || skip_fallback) && drop_exact && ((chol && sol.method !== :cholesky) || suspicious))
-            if Eprevs === nothing || length(Eprevs) < nstates   # no previous energies: dense eigendecomposition
+        if nstates > 1 && !((chol && sol.method !== :cholesky) || (auto_precision && drop_exact && suspicious))
+            if !chol                                            # an explicit non-Cholesky solver (checks at small M)
                 te = time()
                 append!(sols, canonical_roots(H, S, nstates)[2:end])
                 append!(tst, fill((time() - te) / (nstates - 1), nstates - 1))
             else
+                known = Eprevs !== nothing && length(Eprevs) >= nstates
+                g = known ? nothing : start_energies(solver, H, S, nstates)
+                σs = known ? Eprevs : g === nothing ? T[] : T.(g.E)
                 _release!(size(S, 1))
                 work = _work_like(S, ooc)
-                for j in 2:nstates
+                for j in 2:min(nstates, length(σs))
                     te = time()
-                    d = dEprevs === nothing || length(dEprevs) < j ? nothing : dEprevs[j]
-                    push!(sols, solve_excited(solver isa PivotedSubset ? solver.inner : solver, H, S, sols; σ0=Eprevs[j], δ0=d,
-                                              work=work, ooc=ooc))
+                    d = !known ? g.δ : dEprevs === nothing || length(dEprevs) < j ? nothing : dEprevs[j]
+                    push!(sols, solve_excited(solver, H, S, sols; σ0=σs[j], δ0=d, work=work, ooc=ooc))
                     push!(tst, time() - te)
                 end
                 work = nothing

@@ -3,8 +3,8 @@
 # Default: Cholesky projection with shifted inverse iteration (no eigendecomposition of S).
 #   S = L Lᵀ, P = L⁻¹ H L⁻ᵀ (two triangular solves), Cholesky of (P − σI) and forward/backward substitution.
 # With the energy of the previous stage, H − σS is factored directly instead. If S is not positive definite in the
-# working precision or the iteration does not converge, the solver falls back to a pivoted subset or canonical
-# orthogonalization.
+# working precision or the iteration does not converge, the solve is reported as failed and the driver raises the
+# precision; a full eigendecomposition never runs automatically.
 
 using LinearAlgebra
 using GenericLinearAlgebra
@@ -29,17 +29,17 @@ variational upper bound. Used when exact or near dependencies make S indefinite 
 """
 Base.@kwdef struct PivotedSubset <: Solver
     rel::Union{Nothing,Float64} = nothing
-    inner::Solver = CholeskyInverseIteration(fallback=CanonicalCut())
+    inner::Solver = CholeskyInverseIteration()
 end
 
 """
-    CholeskyInverseIteration(; maxit, restol, fallback, ozaki_min, dense_max, factor_S, etol_rel)
+    CholeskyInverseIteration(; maxit, restol, ozaki_min, factor_S, etol_rel)
 
 - `restol`: acceptance threshold of the residual ‖Hc − ESc‖/(‖Hc‖ + |E|‖Sc‖) (never stricter than √eps of the working
-  precision); otherwise `fallback` is used.
+  precision); otherwise the solve is reported as failed (E = NaN) and `run_fc` raises the precision. There is no automatic
+  full eigendecomposition: it takes hours in extended precision already for a few thousand functions.
 - `ozaki_min`: for M ≥ ozaki_min, Cholesky and triangular solves use Ozaki-scheme products (left-looking
   `chol_lower_crt_left!`, or right-looking `chol_lower_ozaki!` if memory is short); below it the persistent-worker `chol_lower_persist!`. `typemax(Int)` disables it.
-- `dense_max`: largest M for the dense fallbacks (full eigendecomposition, pivoted Cholesky); larger problems fail instead.
 - `factor_S = false`: with the previous stage's energy, skip the Cholesky of S (only used to check positive definiteness and
   to estimate its smallest eigenvalue `smin`, which then becomes NaN). E and the wave function are unchanged.
 - `etol_rel = r > 0`: with the previous stage's energy, stop the inverse iteration once the change of E is below r·δ0
@@ -48,18 +48,15 @@ end
 Base.@kwdef struct CholeskyInverseIteration <: Solver
     maxit::Int = 30
     restol::Float64 = 1e-30
-    fallback::Union{Nothing,Solver} = nothing
     ozaki_min::Int = 512
-    dense_max::Int = 2000
     factor_S::Bool = true
     etol_rel::Float64 = 0.0
 end
-"Default solver: Cholesky + inverse iteration, falling back to a pivoted subset, then canonical orthogonalization."
-default_solver() = CholeskyInverseIteration(fallback=PivotedSubset())
+"Default solver: Cholesky + inverse iteration."
+default_solver() = CholeskyInverseIteration()
 
 describe(io::IO, s::CholeskyInverseIteration) =
-    println(io, "solver=cholesky+inverse-iteration maxit=$(s.maxit) restol=$(s.restol) ozaki_min=$(s.ozaki_min) fallback=",
-            s.fallback === nothing ? "none" : nameof(typeof(s.fallback)), s.factor_S ? "" : " factor_S=false",
+    println(io, "solver=cholesky+inverse-iteration maxit=$(s.maxit) restol=$(s.restol) ozaki_min=$(s.ozaki_min)", s.factor_S ? "" : " factor_S=false",
             s.etol_rel > 0 ? " etol_rel=$(s.etol_rel)" : "")
 describe(io::IO, s::PivotedSubset) = (print(io, "solver=pivoted-subset rel=", s.rel === nothing ? "eps" : s.rel, " inner: "); describe(io, s.inner))
 describe(io::IO, s::CanonicalCut) = println(io, "solver=canonical-cut rel=", s.rel === nothing ? "eps" : s.rel)
@@ -75,7 +72,7 @@ Base.@kwdef struct Solution{T}
     ndropped::Int = 0
     lambda_min::Float64 = NaN
     lambda_max::Float64 = NaN
-    note::String = ""          # reason for a fallback
+    note::String = ""          # reason for a failure
     smin::Float64 = NaN        # estimate of the smallest eigenvalue of S (inverse power iteration with its Cholesky factor)
 end
 _with_note(s::Solution{T}, note) where {T} =
@@ -145,14 +142,13 @@ function _factor_like(S::Packed, o::OOCSolve)
 end
 _factor_like(S, o::OOCSolve) = throw(ArgumentError("spill = :HSL requires packed matrices"))
 
-# `nofallback = true`: if the Cholesky path fails, return method = :cholesky_failed (E = NaN) without running the fallback
-# (used by auto_precision, which re-solves at higher precision anyway).
+# If the Cholesky path fails, the result has method = :cholesky_failed and E = NaN (`run_fc` then raises the precision).
 # `reuse = (L, σ)`: factor of H − σS of the previous stage (its leading block equals the current one); the same σ is used,
 # the old factor is copied and only the rest is factored.
 # `keep = Ref{Any}()`: on success, receives (L=, σ=, reused=) of this stage for the next stage's `reuse`.
 # Both apply only with Ozaki-scheme factorization (M ≥ ozaki_min) in RAM (no `ooc`) and a previous energy.
 function solve(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}; σ0=nothing, δ0=nothing,
-               nofallback::Bool=false, ooc::Union{Nothing,OOCSolve}=nothing, reuse=nothing, keep=nothing) where {T}
+               ooc::Union{Nothing,OOCSolve}=nothing, reuse=nothing, keep=nothing) where {T}
     oz = size(H, 1) >= s.ozaki_min
     tol = max(s.restol, sqrt(Float64(eps(T))))             # reachable in the working precision
     r = _solve_chol(H, S, σ0, s.maxit, oz, δ0; ooc=ooc, factor_S=s.factor_S, etol_rel=s.etol_rel, restol=tol, reuse=reuse, keep=keep)
@@ -181,13 +177,7 @@ function solve(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMat
         why = conv ? "residual=$(round(res; sigdigits=3))" : "not_converged(nit=$nit)"
     end
     keep === nothing || (keep[] = nothing)                 # a failed stage does not hand its factor on
-    nofallback && return Solution{T}(E=T(NaN), c=T[], method=:cholesky_failed, residual=NaN, converged=false, note=why)
-    size(H, 1) > s.dense_max &&
-        return Solution{T}(E=T(NaN), c=T[], method=:cholesky_failed, residual=NaN, converged=false,
-                           note=why * " no_dense_fallback(M>$(s.dense_max))")
-    s.fallback === nothing && error("Cholesky path failed ($why) and there is no fallback")
-    f = solve(s.fallback, _dense(H), _dense(S); σ0=σ0, δ0=δ0)
-    _with_note(f, isempty(f.note) ? "cholesky_fallback:" * why : "cholesky_fallback:" * why * " " * f.note)
+    Solution{T}(E=T(NaN), c=T[], method=:cholesky_failed, residual=NaN, converged=false, note=why)
 end
 
 """
@@ -245,8 +235,8 @@ solve(s::CanonicalCut, H::Matrix{T}, S::Matrix{T}; σ0=nothing, δ0=nothing) whe
 """
     canonical_roots(s::CanonicalCut, H, S, k) -> Vector{Solution}
 
-The lowest k eigenpairs by canonical orthogonalization (full eigendecomposition of S; several times M³). Used for the first
-stage of excited states and as a fallback.
+The lowest k eigenpairs by canonical orthogonalization (full eigendecomposition of S; several times M³). Only for an explicit
+`solver=CanonicalCut()` (small M, as a check).
 """
 function canonical_roots(s::CanonicalCut, H::Matrix{T}, S::Matrix{T}, k::Int) where {T}
     ev = eigen_mt(Symmetric(S))
@@ -271,8 +261,7 @@ The (length(lower)+1)-th state of the same matrices; `lower` are the converged l
 states are lifted by c·(SX)(SX)ᵀ and H − σS + c·(SX)(SX)ᵀ is factored for inverse iteration (`lift` of `lowest_eig_si`).
 σ is the previous stage's energy of this state lowered by twice its decrease, as for the ground state. A successful
 factorization proves σ lies below the lowest state not lifted, so the result is the state with this index.
-`work` is storage shaped like H, reused across states. If a lower state was not solved by the Cholesky path, or this
-path fails, the dense eigendecomposition (`canonical_roots`) is used.
+`work` is storage shaped like H, reused across states. If this fails, the result has method = :excited_failed and E = NaN.
 """
 function solve_excited(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}, lower::Vector{Solution{T}};
                        σ0, δ0=nothing, work=nothing, ooc::Union{Nothing,OOCSolve}=nothing) where {T}
@@ -306,15 +295,34 @@ function solve_excited(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::Abs
             δ *= 100
         end
     end
-    if size(H, 1) > s.dense_max         # report failure (E = NaN); the driver keeps using the previous E as the shift
-        return Solution{T}(E=T(NaN), c=zeros(T, size(H, 1)), method=:excited_failed, residual=NaN, converged=false,
-                           note="excited_failed:" * why)
-    end
-    f = canonical_roots(H, S, k)
-    length(f) < k && error("excited state $k: only $(length(f)) dimensions remain after canonical orthogonalization")
-    _with_note(f[k], "excited_fallback:" * why)
+    # report the failure; the driver raises the precision, or keeps using the previous E as the shift
+    Solution{T}(E=T(NaN), c=zeros(T, size(H, 1)), method=:excited_failed, residual=NaN, converged=false, note="excited_failed:" * why)
 end
 solve_excited(s::Solver, H, S, lower; kw...) = _with_note(canonical_roots(H, S, length(lower) + 1)[end], "excited:canonical")
+
+"""
+    start_energies(H, S, k) -> (E, δ) or nothing
+
+Approximate lowest k eigenvalues to start excited states without previous energies: P = L⁻¹HL⁻ᵀ (S = LLᵀ) in the working
+precision, its eigenvalues in Float64. δ is the error scale of the Float64 step. `nothing` if S is not positive definite.
+"""
+function start_energies(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}, k::Int) where {T}
+    oz = size(H, 1) >= s.ozaki_min
+    trsm! = oz ? trsm_lower_ozaki! : ltri_solve!
+    L = fresh(S); _chol_fn(oz, nothing)(L) || return nothing
+    tril!(L)
+    P64 = _reduced64(H, L, trsm!)
+    (E=eigvals(Symmetric(P64), 1:min(k, size(P64, 1))), δ=max(1e-9, maximum(abs, P64) * 1e-12))
+end
+"L⁻¹HL⁻ᵀ, symmetrized, in Float64."
+function _reduced64(H, L, trsm!)
+    P = _reduced(H, L, trsm!); P64 = Float64.(P); (P64 .+ P64') ./ 2
+end
+function _reduced(H, L, trsm!)
+    Y = H isa Packed ? Matrix(H) : fresh(H); trsm!(Y, L)    # L⁻¹H (dense)
+    P = permutedims(Y); trsm!(P, L)                             # L⁻¹HL⁻ᵀ (H symmetric)
+    P
+end
 
 "Scratch storage shaped like S (distinct elements for dense BigFloat)."
 _work_like(S::Packed, ooc=nothing) = ooc === nothing ? _packed_like(S) : _packed_like(S; dir=ooc.dir, evict=ooc.evict === :cache)
@@ -392,9 +400,7 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         end
         return :shift_not_below_E1
     end
-    Y = H isa Packed ? Matrix(H) : fresh(H); trsm!(Y, L)   # L⁻¹H (dense)
-    P = permutedims(Y); trsm!(P, L)                            # L⁻¹HL⁻ᵀ (H symmetric)
-    M = size(P, 1)
+    P = _reduced(H, L, trsm!)
     P64 = Float64.(P); P64 .= (P64 .+ P64') ./ 2
     e = eigen(Symmetric(P64), 1:1)
     σc, v0, δ = e.values[1], e.vectors[:, 1], max(1e-9, maximum(abs, P64) * 1e-12)

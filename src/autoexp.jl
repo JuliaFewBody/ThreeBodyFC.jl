@@ -93,7 +93,7 @@ Choose exponent sets (α, β, γ) one at a time at stage `n` (greedy).
 - Gain of a set = decrease of the objective ÷ increase of the symmetrized dimension M. Stop when it falls below the gain of raising
   the stage n → n+1 with the current sets, or at `maxsets` sets.
 - Candidates that do not take the Cholesky path in the working precision (Wide256 by default) are re-solved in BigFloat
-  `bigbits` bits (fallback energies are upper bounds but understate the gain).
+  `bigbits` bits.
 - `budget = M_b`: instead of stopping, raise the stage and compare candidates again, until M at stage n+1 reaches M_b or `maxsets`.
   The decision is always the local gain at the current M (no extrapolation).
 - `exhaustive = false` (default): evaluate the coarse representatives of each candidate class, then refine around the top three
@@ -138,8 +138,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
     ctx = get(kw, :auto_precision, false) ? nothing :
           IntegralContext(get(kw, :T, Wide256), get(kw, :engine, KernelQuadrature(get(kw, :T, Wide256))), get(kw, :logvar, LogVariable());
                           kernel_cap=cache_cap, elem_cap=cache_cap)
-    # Candidates whose S is intractable in the working precision are re-solved in BigFloat bigbits bits instead of the dense
-    # fallback (much faster; fallback energies are subspace upper bounds and understate the gain of diffuse candidates)
+    # Candidates whose S is intractable in the working precision are re-solved in BigFloat bigbits bits
     ctxbig = Ref{Any}(Dict{Int,Any}()); nbig = Ref(0)          # BigFloat contexts per bit count
     # candidate evaluation raises the precision by its own rule (to share the integral memory between candidates); run_fc's
     # automatic raise is used only when auto_precision = true is passed (ctx = nothing)
@@ -178,7 +177,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
             r1 = nothing
             if !skipx4
                 r1v = run_fc(sys, mk(ps); stages=m:m, nstates=nstates, symmetry=sym, io=devnull, context=ctx, threshold=th,
-                             auto_precision=ctx === nothing, skip_fallback=(ctx !== nothing && !bigT), kwr...)
+                             auto_precision=ctx === nothing, kwr...)
                 # also re-solve when run_fc returned nothing because a stage failed in the working precision
                 r1 = isempty(r1v) ? nothing : r1v[end]
                 r1 === nothing && (ctx === nothing || bigT) && return nothing
@@ -187,7 +186,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
             if ctx !== nothing && !bigT && (r1 === nothing || !clean(r1))
                 nbig[] += 1
                 # if the re-solve does not take the Cholesky path either, double the bits (up to 4×); never accept a non-Cholesky
-                # result (a pivoted fallback can give energies far below the true E when the precision is insufficient)
+                # result (energies can come out far below the true E when the precision is insufficient)
                 kb = (; (k => v for (k, v) in pairs(kwr) if !(k in (:T, :engine)))...)
                 b = bigbits; rb = nothing
                 while true
@@ -195,7 +194,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
                         c = get!(() -> IntegralContext(BigFloat, KernelQuadrature(BigFloat), get(kw, :logvar, LogVariable());
                                                        kernel_cap=cache_cap, elem_cap=cache_cap), ctxbig[], b)
                         v = run_fc(sys, mk(ps); stages=m:m, nstates=nstates, symmetry=sym, io=devnull, context=c, threshold=th,
-                                   auto_precision=false, skip_fallback=true, T=BigFloat, engine=KernelQuadrature(BigFloat), kb...)
+                                   auto_precision=false, T=BigFloat, engine=KernelQuadrature(BigFloat), kb...)
                         isempty(v) ? nothing : v[end]
                     end
                     (rb !== nothing && clean(rb)) && break

@@ -113,7 +113,7 @@ end
     @test rd[1].E < -2.89
     @test startswith(sprint(show, r[1]), "StageResult(n=1, M=") && occursin("solved", sprint(show, MIME"text/plain"(), r)) && occursin("ΔE", sprint(show, MIME"text/plain"(), r))
     @test_throws ArgumentError count_basis(sys, es; stages=1:1, rule=rule, logvar=LogVariable(1), io=devnull)
-    a = run_fc(sys; stages=2:2, sets=:simple, io=devnull); b = run_fc(sys; stages=2:2, sets=:simple, io=devnull, drop_exact=false)
+    a = run_fc(sys; stages=2:2, sets=:simple, io=devnull); b = run_fc(sys; stages=2:2, sets=:simple, io=devnull, drop_exact=false, solver=PivotedSubset())
     @test a[1].nexact == 2 == b[1].solution.ndropped && a[1].solution.method == :cholesky && a[1].Msolved == b[1].Msolved
     @test abs(a[1].E - b[1].E) < 1e-55
     @test_logs (:warn, r"working precision") match_mode=:any run_fc(sys; stages=1:2, sets=:simple, T=Float64, io=devnull)
@@ -676,7 +676,7 @@ end
               auto_precision=false, io=devnull)
         M5 = 0
         for fS in (false, true)
-            sv = CholeskyInverseIteration(fallback=PivotedSubset(), ozaki_min=64, factor_S=fS)
+            sv = CholeskyInverseIteration(ozaki_min=64, factor_S=fS)
             a = run_fc(mu, esm; kw..., solver=sv, reuse_factor=false); b = run_fc(mu, esm; kw..., solver=sv)
             @test all(s.solution.method === :cholesky for s in b)
             @test all(b[n].basis[1:length(b[n-1].basis)] == b[n-1].basis for n in 2:5)
@@ -690,7 +690,7 @@ end
             M5 = length(b[5].basis)
         end
         io = IOBuffer()
-        r = run_fc(mu, esm; kw..., io=io, solver=CholeskyInverseIteration(fallback=PivotedSubset(), ozaki_min=64),
+        r = run_fc(mu, esm; kw..., io=io, solver=CholeskyInverseIteration(ozaki_min=64),
                    max_mem_gb=max(ThreeBodyFC._matrix_gb(BigFloat, M5), ThreeBodyFC._build_gb(BigFloat, M5)) * 1.0001)
         @test occursin("not reused", String(take!(io))) && !occursin("factor_reused", r[5].solution.note)
     end
