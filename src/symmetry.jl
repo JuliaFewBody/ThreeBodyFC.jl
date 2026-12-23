@@ -80,7 +80,7 @@ end
 
 function assemble_projected(sym::Exchange, hd::HamiltonianData{T}, ctx, es::ExponentSets, basis::Vector{Key};
                             ntasks::Int=Threads.nthreads(), packed::Bool=false, progress::Real=0, io::IO=stdout,
-                            dscale=nothing, kw...) where {T}
+                            spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing, kw...) where {T}
     idx = Dict(b => i for (i, b) in enumerate(basis))
     sym = _component_symmetry(sym, hd)                  # unnatural parity flips the sign of component mirrors
     mirror = [get(idx, _mirror_key(t, es, _maxcomp(hd)), 0) for t in basis]
@@ -89,7 +89,7 @@ function assemble_projected(sym::Exchange, hd::HamiltonianData{T}, ctx, es::Expo
     C = ExchangeMap(length(basis), reps, mirror, sym.sign)
     if packed && T === BigFloat
         tab = _filled_table(hd, ctx, es, basis; rows=reps, ntasks=ntasks, kw...)
-        H, S = _fill_packed_exchange(tab, reps, mirror, sym.sign, ntasks; progress=progress, io=io, dscale=dscale)
+        H, S = _fill_packed_exchange(tab, reps, mirror, sym.sign, ntasks; progress=progress, io=io, spill_dirs=spill_dirs, dscale=dscale)
         return (H, S, C)
     end
     H, S = assemble(hd, ctx, es, basis; rows=reps, ntasks=ntasks, progress=progress, io=io, kw...)

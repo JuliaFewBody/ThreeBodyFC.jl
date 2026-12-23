@@ -552,6 +552,60 @@ function set_rule(sys::ThreeBody; nsets::Int=4, symmetry=nothing)
     (es=ExponentSets(D.(a), D.(b), D.(γ)), c=c, Z=Z, inrange=base && inr, family=fam, w2=nothing)
 end
 
+"""
+    theory_sets(sys; n, L, spin=:singlet, deep=false, prune=!deep) -> (es, nstates, symmetry, K, c, κ, inrange, rule)
+
+Exponent sets without search for the state 1s nL (`spin` = :singlet / :triplet) of a two-electron atom (charges (−,−,+Z), Z ≥ 2),
+from the cusp exponent c = Zμ and the decay κ = (Z−1)μ/n of the screened outer electron. The 5–7 sets are
+- (c, c, 0) (only for singlet S by default), a ladder (c, κ, 0), (c, 2κ, 0) (for L = 1 all κ·2^j ≤ c/2), and (c−κ, 0, κ)
+  ((c−κ/2, κ/2, κ/2) for L ≥ 2);
+- two inner sets by the order K of the three-body coalescence (¹S 0, ³S 2, otherwise L): (c/√2, c/√2, c−c/√2), (c/2, c/2, c/2) for K ≤ 1;
+  (c/2, c/2, c/2), (c/2, c/2, c/4) for K ≥ 2; (c/2, c/(2√2), c/(2√2)), (c/2, c/4, c/2) for triplets with L ≥ 2.
+`prune=false` (rule :thK10) keeps (c, c, 0) for every state and uses (c−κ, 0, κ) for L ≥ 2 too. `deep=true` (rule :thK11) is
+:thK10 with inner sets α ≠ β for all triplets, which pays off from stage 4.
+Solve with `symmetry` and `nstates` of the result; the state is the `nstates`-th root. `inrange` is true for the tested range (infinite
+nuclear mass, Z = 2–4).
+"""
+function theory_sets(sys::ThreeBody; n::Int, L::Int, spin::Symbol=:singlet, deep::Bool=false, prune::Bool=!deep)
+    spin in (:singlet, :triplet) || throw(ArgumentError("theory_sets: spin must be :singlet or :triplet"))
+    deep && prune && throw(ArgumentError("theory_sets: deep and prune cannot be combined (untested)"))
+    trip = spin === :triplet
+    0 <= L < n || throw(ArgumentError("theory_sets: 0 ≤ L < n required"))
+    (trip || L > 0 || n >= 1) || throw(ArgumentError("theory_sets: no such state"))
+    trip && L == 0 && n < 2 && throw(ArgumentError("theory_sets: ³S requires n ≥ 2"))
+    m1, m2, m3 = (parse(Float64, x) for x in sys.masses)
+    m1 == m2 || throw(ArgumentError("theory_sets: particles 1 and 2 must have equal masses (two electrons)"))
+    g = exponent_grid(sys, 1)
+    g === nothing && throw(ArgumentError("theory_sets: no exponent grid for the pair of particle 1"))
+    μ = isfinite(m3) ? m1 * m3 / (m1 + m3) : m1
+    Z = round(Int, g.center / μ); Z >= 2 || throw(ArgumentError("theory_sets: requires an atom with Z ≥ 2 (Z = 1 has no bound singly excited states)"))
+    c = Z * μ; κ = (Z - 1) * μ / n
+    K = L == 0 ? (trip ? 2 : 0) : L
+    ps = Tuple{Float64,Float64,Float64}[(c, c, 0.0)]
+    if L == 1
+        j = 0; while κ * 2.0^j < c / 2 + 1e-9; push!(ps, (c, κ * 2.0^j, 0.0)); j += 1; end
+    else
+        for j in 0:1; κ * 2.0^j < c - 1e-9 && push!(ps, (c, κ * 2.0^j, 0.0)); end
+    end
+    push!(ps, prune && L >= 2 ? (c - κ / 2, κ / 2, κ / 2) : (c - κ, 0.0, κ))   # thK13: δ = κ/2 for L ≥ 2
+    s2 = 1 / sqrt(2.0)
+    if K <= 1
+        if deep && trip && L == 1
+            gtp = c * sqrt(s2 * (1 - s2)); append!(ps, [(c * s2, c * (1 - s2), c * s2), (c * s2, gtp, gtp)])
+        else
+            append!(ps, [(c * s2, c * s2, c - c * s2), (c / 2, c / 2, c / 2)])
+        end
+    elseif trip && (L >= 2 || deep)
+        append!(ps, [(c / 2, c / (2sqrt(2.0)), c / (2sqrt(2.0))), (c / 2, c / 4, c / 2)])
+    else
+        append!(ps, [(c / 2, c / 2, c / 2), (c / 2, c / 2, c / 4)])
+    end
+    prune && (trip || L >= 1) && filter!(p -> p != (c, c, 0.0), ps)              # thK13: no core (c, c, 0) except for singlet S
+    es = binary_exponents(ExponentSets(getindex.(ps, 1), getindex.(ps, 2), getindex.(ps, 3)))
+    (es=es, nstates=n - max(L, Int(trip)), symmetry=Exchange(trip ? -1 : 1), K=K, c=c, κ=κ,
+     inrange=!isfinite(m3) && 2 <= Z <= 4, rule=deep ? :thK11 : prune ? :thK13 : :thK10)
+end
+
 # Z=1 heavy pair (+,+,−) of two heavy like-charged particles and one light opposite one (pdμ, dtμ type): 1–3 and 2–3 attractive, 1–2 repulsive, m₃ lightest
 function _heavy_pair_shape(sys::ThreeBody, m1, m2, m3)
     (isfinite(m1) && isfinite(m2) && isfinite(m3) && m3 > 0 && m3 < min(m1, m2)) || return false

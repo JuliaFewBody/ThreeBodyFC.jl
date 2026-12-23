@@ -15,6 +15,16 @@ const _PW_ENABLED = Ref(true)          # false: monomial path (for checks)
 
 _poch(x, n) = prod((x + i for i in 0:n-1); init=one(x))
 _tq(::Type{T}, r::Rational{BigInt}) where {T} = T(_big(() -> BigFloat(numerator(r)) / BigFloat(denominator(r))))
+# Rational coefficients rounded to the working type, remembered per task (the rounding depends on the current BigFloat precision)
+_pw_sackT(::Type{T}, C::Int, l::Int, R) where {T} =
+    get!(_tls(:pwsackT, () -> Dict{Tuple{DataType,Int,Int,Int},Any}()), (T, precision(BigFloat), C, l)) do
+        T[_tq(T, co) for (_, co) in R]
+    end::Vector{T}
+# `comps` is the object remembered by Angular.legendre_components, so the key is its identity (IdDict, which also keeps it alive)
+_pw_compsT(::Type{T}, comps) where {T} =
+    get!(_tls(:pwcompsT, () -> IdDict{Any,Any}()), (comps, T, precision(BigFloat))) do
+        [T[_tq(T, v) for (_, _, v) in terms] for (_, terms) in comps]
+    end::Vector{Vector{T}}
 
 """Legendre components R_{C,l} = Σ co r_<^e r_>^{C−e} of r₁₂^C as (e, co). ₂F₁(l − C/2, −(C+1)/2; l + 3/2; t²) terminates by its second
 argument for odd C ≥ −1 and by its first for even C ≥ 0 (even C gives 0 for l > C/2; r₁₂^C is a polynomial of degree C/2 in x)."""
@@ -37,6 +47,29 @@ _bernstein(x0) = (z = 1 - 2x0; z + sqrt(z^2 - 1))
 # Tables are read from per-task copies (task_local_storage); a per-table lock is taken only when building one
 # (a single global lock stalled the threads during the first assembly at large L).
 _tls(k::Symbol, f) = get!(f, task_local_storage(), k)
+
+# Node-count estimates (_pw_need, _pw_need_u) are pure functions of their arguments: a lock-free table per task, backed by a
+# table shared by all tasks (each assembly starts new tasks, which would otherwise repeat every estimate).
+const _PWKEY_N = Tuple{Int,Int,Int,Int,Float64,Float64,Float64,Float64}
+const _PWKEY_U = Tuple{Int,Int,Int,Int,Float64,Float64,Float64,Float64,Float64}
+const _PWNEED_G = Dict{_PWKEY_N,Int}()
+const _PWNEEDU_G = Dict{_PWKEY_U,Int}()
+const _PWNEED_LOCK = ReentrantLock()
+const _PWNEED_CAP = 4_000_000                   # the shared table is emptied beyond this size (about 100 bytes per entry)
+function _pw_cached(f, k::Symbol, G::Dict{K,Int}, key::K) where {K}
+    d = _tls(k, () -> Dict{K,Int}())::Dict{K,Int}
+    v = get(d, key, typemin(Int))
+    v != typemin(Int) && return v
+    v = lock(() -> get(G, key, typemin(Int)), _PWNEED_LOCK)
+    if v == typemin(Int)
+        v = f()
+        lock(_PWNEED_LOCK) do
+            length(G) >= _PWNEED_CAP && empty!(G)
+            G[key] = v
+        end
+    end
+    d[key] = v
+end
 const _PWNLOCK = ReentrantLock()
 # node counts are rounded to a ladder of multiples of 8 in steps of 2^{1/4} (fewer table variants, at most 19% more nodes)
 function _pw_table(::Type{T}, nmin::Int) where {T}
@@ -58,7 +91,7 @@ end
 # working precision, minimizing n over ρ' inside the pole (no fitted constants).
 function _pw_need(lne::Float64, p::Int, M::Int, D::Int, side::Int, a::Float64, b::Float64, w2::Float64)
     key = (p, M, D, side, lne, a, b, w2)
-    get!(_tls(:pwneed, () -> Dict{Tuple{Int,Int,Int,Int,Float64,Float64,Float64,Float64},Int}()), key) do
+    _pw_cached(:pwneed, _PWNEED_G, key) do
         κ(t) = side == 1 ? a * t + b : a + b * t
         σ(t) = side == 1 ? t + w2 : 1 + w2 * t
         φ(t) = (p > 0 ? p * log(abs(t)) : 0.0) - (M + 1) * log(abs(κ(t))) + (D != 0 ? D * log(abs(σ(t))) : 0.0)
@@ -153,7 +186,7 @@ end
 # of its maximum (the weight (1−u)^Q suppresses it); u_s < 0 always counts.
 function _pw_need_u(lne::Float64, p::Int, M::Int, D::Int, J::Int, α::Float64, β::Float64, γ::Float64, δ::Float64)
     key = (p, M, D, J, lne, α, β, γ, δ)
-    get!(_tls(:pwneedu, () -> Dict{NTuple{9,Any},Int}()), key) do
+    _pw_cached(:pwneedu, _PWNEEDU_G, key) do
         X = α / (α + β)
         φ(u) = (t = (β / α) * u / (1 - u);
                 (p > 0 ? p * log(abs(t)) : 0.0) - (M + 1) * log(abs(α * t + β)) + (D != 0 ? D * log(abs(γ * t + δ)) : 0.0) + log(abs((β / α) / (1 - u)^2)))
@@ -211,16 +244,17 @@ function pw_element(ctx::IntegralContext{T}, comps, A::Int, B::Int, C::Int, D::I
     tp2 = _pw_tpow(g2, maximum(B + Q + l for (l, terms) in comps for (P, Q, _) in terms))
     s = zero(T)
     h1 = Vector{T}(undef, n1); h2 = Vector{T}(undef, n2)
-    for (l, terms) in comps
+    tv = _pw_compsT(T, comps)
+    for (li, (l, terms)) in enumerate(comps)
         R = _sack(C, l)                                        # e = l + 2k; Horner in t² over Σ_k co_k
         isempty(R) && continue                                 # even C with l > C/2 (R_{C,l} = 0)
-        cs = [_tq(T, co) for (_, co) in R]
+        cs = _pw_sackT(T, C, l, R)
         _pw_horner!(h1, cs, g1.t2); _pw_horner!(h2, cs, g2.t2)
         acc = zero(T)
-        for (P, Q, v) in terms
+        for (ti, (P, Q, v)) in enumerate(terms)
             r1, r2 = radial(A + B + P + Q + C + D + 1)
             part = _pw_dot2(h1, tp1[A+P+l+1], r1, n1) + _pw_dot2(h2, tp2[B+Q+l+1], r2, n2)
-            acc += _tq(T, v) * part
+            acc += tv[li][ti] * part
         end
         s += acc * 2 / (2l + 1)
     end

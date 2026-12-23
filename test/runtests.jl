@@ -5,15 +5,20 @@ using ThreeBodyFC: IntegralContext, ElementCache, element!, KernelQuadrature, Lo
 
 # On CI (single thread, time limit) only the fast test sets run; set THREEBODYFC_FULL_TESTS=true to run everything.
 const QUICK = get(ENV, "CI", "") == "true" && get(ENV, "THREEBODYFC_FULL_TESTS", "") != "true"
-const QUICKSET = Set(["element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) is bit-identical to diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
+const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) is bit-identical to diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
+# THREEBODYFC_TEST_PART="k/n" runs only every n-th test set starting from the k-th (to run the suite in n processes).
+const PART = Tuple(parse.(Int, split(get(ENV, "THREEBODYFC_TEST_PART", "1/1"), "/")))
+const NTS = Ref(0)
 macro ts(name, body)
-    esc(:(if !QUICK || $name in QUICKSET
+    esc(:(if (!QUICK || $name in QUICKSET) && (NTS[] += 1; mod1(NTS[], PART[2]) == PART[1])
               @testset $name $body
           end))
 end
 
 
 const T = Float64x4
+# equal up to rounding (the out-of-core Cholesky is right-looking, the one in RAM left-looking)
+near_E(x, y) = all(abs.(x .- y) .<= 1e-60 .* abs.(x))
 
 @ts "element integral identity σ = r₁ + r₂" begin
     ctx = IntegralContext(T, KernelQuadrature(), LogVariable())
@@ -82,10 +87,10 @@ end
     @test rd[1].E < -2.89
     @test startswith(sprint(show, r[1]), "StageResult(n=1, M=") && occursin("solved", sprint(show, MIME"text/plain"(), r)) && occursin("ΔE", sprint(show, MIME"text/plain"(), r))
     @test_throws ArgumentError count_basis(sys, es; stages=1:1, rule=rule, logvar=LogVariable(1), io=devnull)
-    a = run_fc(sys; stages=2:2, io=devnull); b = run_fc(sys; stages=2:2, io=devnull, drop_exact=false)
+    a = run_fc(sys; stages=2:2, sets=:simple, io=devnull); b = run_fc(sys; stages=2:2, sets=:simple, io=devnull, drop_exact=false)
     @test a[1].nexact == 2 == b[1].solution.ndropped && a[1].solution.method == :cholesky && a[1].Msolved == b[1].Msolved
     @test abs(a[1].E - b[1].E) < 1e-55
-    @test_logs (:warn, r"working precision") match_mode=:any run_fc(sys; stages=1:2, T=Float64, io=devnull)
+    @test_logs (:warn, r"working precision") match_mode=:any run_fc(sys; stages=1:2, sets=:simple, T=Float64, io=devnull)
 end
 
 @ts "new logarithmic form ln(s+βu) (LogVariable(split=true))" begin
@@ -949,6 +954,128 @@ end
     @test isapprox(r.w2, 0.85 * 206.768262^(-0.25); rtol=1e-12) && r.inrange
     @test !w2_rule(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))).inrange
     @test_throws ArgumentError w2_rule(ThreeBody(("Inf", "1", "1"), coulomb(-1, -1, 2)))
+end
+
+@ts "spill = :H / :HS (H, S in memory-mapped files) is bit-identical to RAM" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
+    es = ExponentSets([2.0, 2.0], [2.0, 1.0], [0.0, 0.5])
+    setprecision(BigFloat, 256) do
+        kw = (; stages=1:3, T=BigFloat, engine=KernelQuadrature(BigFloat), symmetry=Exchange(+1), io=devnull, nstates=2, auto_precision=false,
+              solver=CholeskyInverseIteration(ozaki_min=32))
+        a = run_fc(he, es; kw..., spill=:none)
+        for m in (:H, :HS), ev in (false, true)
+            b = run_fc(he, es; kw..., spill=m, spill_dir=tempdir(), spill_evict=ev)
+            @test [[x.E for x in s.states] for s in a] == [[x.E for x in s.states] for s in b]
+        end
+        @test_throws ArgumentError run_fc(he, es; kw..., spill=:L)
+    end
+end
+
+@ts "spill = :auto chooses the storage per stage from max_mem_gb" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
+    es = ExponentSets([2.0, 2.0], [2.0, 1.0], [0.0, 0.5])
+    build_c = ThreeBodyFC._BUILD_C[]; ThreeBodyFC._BUILD_C[] = 0.0          # let the solve estimate alone decide
+    try
+        setprecision(BigFloat, 256) do
+            kw = (; stages=1:4, T=BigFloat, engine=KernelQuadrature(BigFloat), symmetry=Exchange(+1), auto_precision=false,
+                  solver=CholeskyInverseIteration(ozaki_min=32), spill_dir=tempdir())
+            a = run_fc(he, es; kw..., spill=:none, io=devnull)
+            buf = IOBuffer()
+            M = a[end].Msolved - a[end].nexact
+            need(sp) = ThreeBodyFC._need_gb(sp, BigFloat, M, 0.0)           # the residues of L depend on IFMA, so limits lie between the estimates
+            b = run_fc(he, es; kw..., spill=:auto, max_mem_gb=(need(:none) + need(:H)) / 2, io=buf)
+            log = String(take!(buf))
+            @test [s.E for s in a] == [s.E for s in b]
+            @test occursin("spill=auto: stage n=4 (M=$M)", log) && occursin("→ :H (", log)
+            b = run_fc(he, es; kw..., spill=:auto, max_mem_gb=min(0.012, need(:HS) / 2), io=buf)
+            log = String(take!(buf))
+            @test near_E([s.E for s in a], [s.E for s in b])
+            @test occursin(r"stage n=4 \(M=\d+\)[^\n]*→ :HSL \(", log)
+            c = run_fc(he, es; kw..., spill=:auto, max_mem_gb=0.004, io=buf)      # stops at the first stage that does not fit
+            log = String(take!(buf))
+            @test 1 <= length(c) < 4 && near_E([s.E for s in a][1:length(c)], [s.E for s in c]) && occursin("stop: stage n=", log)
+        end
+    finally
+        ThreeBodyFC._BUILD_C[] = build_c
+    end
+    setprecision(BigFloat, 576) do
+        M = 9724; need(sp) = ThreeBodyFC._need_gb(sp, BigFloat, M, 0.0)
+        @test need(:none) > need(:H) > need(:HS)
+        pick(gb) = ThreeBodyFC._auto_spill(BigFloat, M, gb, 0.0)
+        @test pick(1.01need(:none)) === :none && pick((need(:none) + need(:H)) / 2) === :H
+        @test pick((need(:H) + need(:HS)) / 2) === :HS && pick(0.9need(:HS)) === :HSL
+    end
+end
+
+@ts "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
+    es = ExponentSets([2.0, 2.0], [2.0, 1.0], [0.0, 0.5])
+    setprecision(BigFloat, 256) do
+        kw = (; stages=1:4, T=BigFloat, engine=KernelQuadrature(BigFloat), symmetry=Exchange(+1), io=devnull, auto_precision=false)
+        a = run_fc(he, es; kw..., solver=CholeskyInverseIteration(ozaki_min=32))
+        for ev in (false, true), bud in (0.0, 1e-4)
+            b = run_fc(he, es; kw..., solver=CholeskyInverseIteration(ozaki_min=32), spill=:HSL, spill_dir=tempdir(), spill_evict=ev, ooc_budget_gb=bud)
+            @test near_E([s.E for s in a], [s.E for s in b])
+        end
+        c = run_fc(he, es; kw..., solver=CholeskyInverseIteration(ozaki_min=32, factor_S=false, etol_rel=1e-6), spill=:HSL, spill_dir=tempdir())
+        @test all(isnan(s.solution.smin) for s in c[2:end]) && all(s.solution.method === :cholesky for s in c)
+        @test all(abs(c[n].E - a[n].E) <= 1e-6 * (a[n-2].E - a[n-1].E) for n in 3:4)
+    end
+end
+
+@ts "stage_offsets (a stage per exponent set)" begin
+    sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
+    es = ExponentSets([2.0, 1.0], [2.0, 1.0], [0.0, 1.0])
+    kw = (; symmetry=Exchange(+1), io=devnull)
+    plain = run_fc(sys, es; stages=1:3, kw...)
+    up = run_fc(sys, es; stages=1:2, stage_offsets=[1, 1], kw...)        # all sets one stage up: the space of the next stage
+    m(x) = x.Msolved - x.nexact
+    @test m.(up) == m.(plain[2:3]) && all(abs(up[i].E - plain[i+1].E) < 1e-40 for i in 1:2)
+    one = run_fc(sys, es; stages=2:2, stage_offsets=[1, 0], kw...)[end]
+    @test m(plain[2]) < m(one) < m(plain[3]) && plain[3].E < one.E < plain[2].E
+    @test_throws ArgumentError run_fc(sys, es; stages=1:1, stage_offsets=[1], kw...)
+end
+
+@ts "complex rotation (He 1¹S independent of θ, 2s² resonance)" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
+    r = complex_rotation(he, ExponentSets([2.0, 2.0], [2.0, 1.0], zeros(2)); θs=[0.0, 0.3], window=(-3.0, -2.5), stages=3:3,
+                         symmetry=Exchange(1), refine=[-2.9037 + 0im], io=devnull)
+    @test all(abs(x.Eref[1] + 2.903724377) < 1e-5 for x in r) && abs(imag(r[1].Eref[1])) < 1e-40
+    es = ExponentSets([2.0, 1.0, 1.0, 1.0, 0.5], [2.0, 1.0, 0.5, 0.25, 0.5], zeros(5))
+    z = complex_rotation(he, es; θs=[0.3], window=(-0.79, -0.76), maxwidth=0.02, stages=3:3, symmetry=Exchange(1), io=devnull)[1].E
+    @test any(abs(real(e) + 0.77787) < 1e-4 && abs(-2imag(e) - 0.00454) < 1e-4 for e in z)     # Ho 1981
+end
+
+@ts "default sets (default_sets, theory_sets)" begin
+    c(z) = coulomb(-1, -1, z)
+    he = ThreeBody(("1", "1", "Inf"), c(2))
+    sets(r) = Set(zip(r.es.α, r.es.β, r.es.γ))
+    d = default_sets(he)
+    @test d.rule === :thK13 && d.inrange && length(d.es.α) == 5 && sets(d) == sets(theory_sets(he; n=1, L=0))
+    @test sets(default_sets(he; symmetry=Exchange(-1))) == sets(theory_sets(he; n=2, L=0, spin=:triplet))
+    @test sets(default_sets(he; L=1)) == sets(theory_sets(he; n=2, L=1)) && sets(default_sets(he; nstates=3)) == sets(theory_sets(he; n=3, L=0))
+    he4 = default_sets(ThreeBody(("1", "1", "7294.3"), c(2)))
+    @test he4.rule === :thK13 && !he4.inrange
+    @test default_sets(ThreeBody(("1", "1", "Inf"), c(1))).rule === :v2 && default_sets(ThreeBody(("1", "1", "1"), c(1))).rule === :v6
+    @test default_sets(ThreeBody(("1", "1", "1"), c(1)); L=1).rule === :simple
+    @test default_sets(ThreeBody(("206.768262", "1.0", "7294.2996"), c(2))).rule === :simple
+    rev = default_sets(ThreeBody(("Inf", "1", "1"), coulomb(2, -1, -1)))     # nucleus first: exponents in input numbering
+    @test rev.rule === :thK13 && Set(zip(rev.es.γ, rev.es.α, rev.es.β)) == sets(d)
+    buf = IOBuffer(); r = run_fc(he; stages=1:2, io=buf); log = String(take!(buf))
+    s = run_fc(he; stages=1:3, sets=:simple, io=devnull)
+    @test occursin("rule thK13", log) && r[2].E < s[3].E && r[2].Msolved < 3 * s[3].Msolved
+    @test_throws ArgumentError run_fc(he; stages=1:1, sets=:other, io=devnull)
+    # rules :thK10, :thK11, :thK13
+    r = theory_sets(he; n=4, L=2, spin=:triplet, prune=false)
+    @test r.rule == :thK10 && r.nstates == 2 && r.K == 2 && r.inrange && r.symmetry == Exchange(-1)
+    @test r.es.α == [2.0, 2.0, 2.0, 1.75, 1.0, 1.0] && r.es.β[[1, 2, 3, 4, 6]] == [2.0, 0.25, 0.5, 0.0, 0.5] && r.es.γ[6] == 1.0
+    q = theory_sets(he; n=4, L=1, spin=:triplet, deep=true)
+    @test q.rule == :thK11 && q.es.α[6] == q.es.α[7] && isapprox(q.es.β[6], 2 - sqrt(2); atol=1e-6)
+    t = theory_sets(he; n=4, L=2)
+    @test t.rule == :thK13 && t.es.α == [2.0, 2.0, 1.875, 1.0, 1.0] && t.es.β == [0.25, 0.5, 0.125, 1.0, 1.0] && t.es.γ == [0.0, 0.0, 0.125, 1.0, 0.5]
+    @test_throws ArgumentError theory_sets(he; n=3, L=1, deep=true, prune=true)
+    @test_throws ArgumentError theory_sets(he; n=2, L=2)
+    @test_throws ArgumentError theory_sets(ThreeBody(("1", "1", "Inf"), c(1)); n=2, L=1)
 end
 
 @ts "set_rule (sets without search)" begin

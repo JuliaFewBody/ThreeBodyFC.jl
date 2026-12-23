@@ -22,6 +22,7 @@ With `packed=true` and BigFloat, the result is the packed lower triangle (`SymPa
 `progress > 0` prints the fraction of finished columns, elapsed and remaining time to `io` every `progress` seconds.
 `dscale = Ref{Any}(nothing)` (packed only) normalizes by the diagonal of S while filling (same operations as `diagonal_normalize`,
 bit-identical) and stores D = diag(S)^{−1/2} in `dscale[]`.
+`spill_dirs = (dirH, dirS)` (packed only) puts H and/or S in memory-mapped files in these directories.
 
 An element is determined by "row basis (A,B,C,d,j,k) + column term shift (x,y,z,dd,R,jl,k')". Four steps:
 1. Count the distinct column shifts U and build the element index table (|U| × rows, Int32) per (shift, row).
@@ -33,11 +34,11 @@ function assemble(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::ExponentS
                   rows::AbstractVector{Int}=1:length(basis),
                   ntasks::Int=Threads.nthreads(), cache_cap::Int=5_000_000, progress::Real=0, io::IO=stdout,
                   prefetch::Bool=true, packed::Bool=false, release_cache::Bool=false,
-                  dscale=nothing) where {T}
+                  spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing) where {T}
     tab = _filled_table(hd, ctx, es, basis; rows=rows, ntasks=ntasks, cache_cap=cache_cap, prefetch=prefetch,
                         release_cache=release_cache)
     if packed && T === BigFloat && rows == 1:length(basis)
-        return _fill_packed(tab, length(basis), ntasks; progress=progress, io=io, dscale=dscale)
+        return _fill_packed(tab, length(basis), ntasks; progress=progress, io=io, spill_dirs=spill_dirs, dscale=dscale)
     end
     _fill_dense(tab, length(basis), rows, ntasks; progress=progress, io=io)
 end
@@ -409,9 +410,9 @@ end
 # Element values and H coefficients are copied into contiguous MPFR structs (PackedMatrix) and passed as pointers (a BigFloat
 # object is checked on every call and lives at scattered heap addresses).
 function _fill_packed(tab::ElementTable{BigFloat}, M::Int, ntasks::Int; progress::Real=0, io::IO=stdout,
-                      dscale=nothing)
+                      spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing)
     p = precision(BigFloat)
-    H = SymPacked(M; precision=p); S = SymPacked(M; precision=p)
+    H = SymPacked(M; precision=p, dir=spill_dirs[1]); S = SymPacked(M; precision=p, dir=spill_dirs[2])
     idx = tab.idx
     nt = length.(tab.hterms)
     PV = PackedMatrix(length(tab.vals), 1; precision=p)
@@ -496,10 +497,10 @@ end
 # are allocated, compared with the dense path (representative rows × all columns, then (H' + H'ᵀ)/2).
 function _fill_packed_exchange(tab::ElementTable{BigFloat}, reps::Vector{Int}, mirror::Vector{Int}, sgn::Int, ntasks::Int;
                                progress::Real=0, io::IO=stdout,
-                               dscale=nothing)
+                               spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing)
     p = precision(BigFloat)
     Mx = length(reps)
-    H = SymPacked(Mx; precision=p); S = SymPacked(Mx; precision=p)
+    H = SymPacked(Mx; precision=p, dir=spill_dirs[1]); S = SymPacked(Mx; precision=p, dir=spill_dirs[2])
     idx = tab.idx
     nt = length.(tab.hterms)
     ntx = [nt[r] + nt[mirror[r]] for r in reps]

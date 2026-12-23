@@ -74,6 +74,18 @@ end
 # Stage n=0 is ψ₀ itself (the seed set); the generation chain (gen) for n ≥ 1 does not depend on whether n=0 is solved.
 # Returns (input of the next stage, set solved at this stage).
 _stage_range(stages) = (0 in stages ? 0 : 1):maximum(stages)
+
+# With stage_offsets, map the sets added during generation (the exchange α ↔ β) to the number of the original set.
+function _set_parents(es::ExponentSets, nes0::Int)
+    par = zeros(Int, length(es))
+    for i in 1:length(es)
+        j = findfirst(k -> (es.α[k], es.β[k], es.γ[k]) == (es.α[i], es.β[i], es.γ[i]) ||
+                           (es.β[k], es.α[k], es.γ[k]) == (es.α[i], es.β[i], es.γ[i]), 1:nes0)
+        j === nothing && throw(ArgumentError("stage_offsets: the generated set $((es.α[i], es.β[i], es.γ[i])) is not the exchange image of an original set"))
+        par[i] = j
+    end
+    par
+end
 # Seed components: Exchange adds the mirror a ↔ L−a itself, so a = 0 only; without symmetrization a = 0 and L (`_maxcomp`)
 _seed_comps(::Symmetry, L) = 0:0
 _seed_comps(::NoSymmetry, L) = unique([0, L])
@@ -107,6 +119,13 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
 - `nstates = k`: the lowest k states of the symmetry (excited states by lifted inverse iteration, `solve_excited`;
   `r.states`, `r.errors`). The first stage without previous energies uses the dense eigendecomposition; without `E0`,
   lower stages are solved as warm-up (not in the results).
+- `spill = :auto` (packed BigFloat only): per stage, the first storage whose estimate fits `max_mem_gb`: `:none` (all in RAM),
+  `:H`, `:HS` (H, or H and S, in memory-mapped files in `spill_dir`, deleted on creation), `:HSL` (the Cholesky storage too, factored out of
+  core within `ooc_budget_gb`; default 1/8 of a matrix, or what `max_mem_gb` leaves with `:auto`). `:H` and `:HS` are bit-identical to RAM, `:HSL` agrees up to rounding.
+  The storage chosen is printed when it is not RAM. `spill_evict = true` also drops the pages from the page cache.
+- `stage_offsets` (default none): set k uses the functions of stage n + stage_offsets[k] (non-negative integers, one per set), which
+  distributes the basis over the sets and changes the function space. Sets added by generation may only be exchange images.
+- `on_matrices`: function called with the matrices and basis of each stage as a NamedTuple (used by `complex_rotation`).
 - `packed` (default: true for BigFloat): assemble and solve with packed lower triangles (`SymPacked`, about 1/3 of the memory).
 - `L ≥ 1`: total angular momentum with natural parity; seed components a = 0 ((l₁,l₂) = (0,L)), a = 0 and L without
   symmetrization; `seed_components` (e.g. `0:L`) overrides. `unnatural = true`: unnatural parity ((−1)^{L+1}, l₁ + l₂ = L + 1,
@@ -116,8 +135,13 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   H − σS over and factors only the new columns (`chol_lower_ozaki!(A; done=m)`, work ∝ M³ − m³). This applies to packed
   BigFloat, Ozaki-size matrices, no exchange projection, nstates = 1 and a previous energy, and needs `FCRule(dedup=false)`.
 """
-function run_fc(sys::ThreeBody, es0::ExponentSets;
-                stages=1:3, T::Type=Float64x4, rule::FCRule=FCRule(),
+function run_fc(sys::ThreeBody, es0::ExponentSets; T::Type=Float64x4, kwargs...)
+    # A keyword T is only a DataType to the compiler; without this barrier it infers the solver for an arbitrary T (minutes of startup)
+    Base.inferencebarrier(_run_fc)(T, sys, es0; kwargs...)
+end
+
+function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
+                stages=1:3, rule::FCRule=FCRule(),
                 engine::KernelEngine=KernelQuadrature(), logvar::LogVariable=LogVariable(),
                 symmetry::Symmetry=NoSymmetry(), solver::Solver=default_solver(),
                 normalize::Bool=true, reference=nothing, io::IO=stdout, ndigits::Int=21,
@@ -127,8 +151,11 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
                 jump_ratio::Real=100,
                 E0=nothing, dE0=nothing,
                 packed::Union{Nothing,Bool}=nothing, nstates::Int=1, context=nothing, threshold=:auto, L::Int=0,
-                seed_components=nothing, unnatural::Bool=false, reuse_factor::Bool=true,
-                _order::NTuple{3,Int}=(1, 2, 3), _retry_stage::Int=0)
+                seed_components=nothing, unnatural::Bool=false, spill::Symbol=:auto, spill_dir::AbstractString=tempdir(),
+                spill_evict::Bool=false, ooc_budget_gb::Real=0, reuse_factor::Bool=true, on_matrices=nothing, stage_offsets=nothing,
+                _order::NTuple{3,Int}=(1, 2, 3), _retry_stage::Int=0) where {T}
+    spill in (:auto, :none, :H, :HS, :HSL) || throw(ArgumentError("spill must be :auto, :none, :H, :HS or :HSL"))
+    canspill = T === BigFloat && (packed === nothing || packed)      # only packed BigFloat matrices can be on disk
     sys_in = sys
     sys, es0, π = orient(sys, es0, symmetry; io=io)    # reorder internally if the identical pair is not at 1, 2
     order = π == (1, 2, 3) ? _order : π
@@ -175,6 +202,9 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
                                        " (natural parity, components 𝒴_a = u₁^a u₂^{L−a}, a = 0..L)")
         th isa Thresholds && describe(h, th)
         outdir === nothing || println(h, "outdir=", outdir, " checkpoint=", checkpoint, " resume=", resume)
+        spill === :none || (spill === :auto && !canspill) || println(h, "spill=", spill, " spill_dir=", spill_dir, " spill_evict=", spill_evict,
+                spill === :HSL ? (ooc_budget_gb > 0 ? @sprintf(" ooc_budget_gb=%.2f", ooc_budget_gb) : " ooc_budget_gb=auto (1/8 of a matrix)") : "",
+                Base.JLOptions().heap_size_hint == 0 ? "" : @sprintf("  heap-size-hint=%.1f GB", Base.JLOptions().heap_size_hint / 1e9))
     end
     print(io, hdr); flush(io)
     outdir === nothing || _write_header(outdir, hdr)
@@ -206,7 +236,8 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
                    checkpoint=checkpoint, resume=resume, packed=packed,
                    save_wavefunction=save_wavefunction, progress=progress, drop_exact=drop_exact, auto_precision=true,
                    nstates=nstates, threshold=th, _order=order, _retry_stage=retry, L=L, seed_components=seed_components, unnatural=unnatural,
-                   max_bits=max_bits, max_mem_gb=max_mem_gb, jump_ratio=jump_ratio, reuse_factor=reuse_factor,
+                   max_bits=max_bits, max_mem_gb=max_mem_gb, jump_ratio=jump_ratio, spill=spill, spill_dir=spill_dir, spill_evict=spill_evict,
+                   ooc_budget_gb=ooc_budget_gb, reuse_factor=reuse_factor, on_matrices=on_matrices, stage_offsets=stage_offsets,
                    # if no stage was solved in this call (nested re-solves), pass on the E0, dE0 received, so that the jump
                    # detector still works at the last precision
                    E0=isempty(results) ? E0 : [x.E for x in results[end].states],
@@ -214,8 +245,25 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
                        length(results) == 1 ? (E0 === nothing ? nothing : Float64.(T.(_vec(E0)) .- [x.E for x in results[end].states][1:length(_vec(E0))])) : dE0)
         end
     end
+    # stage_offsets: set k uses the functions of stage n + offsets[k]; the generation chain runs max(offsets) stages ahead
+    nes0 = length(es); chain = Dict{Int,Vector{Key}}(); ngen = 0
+    if stage_offsets !== nothing
+        length(stage_offsets) == nes0 || throw(ArgumentError("stage_offsets has length $(length(stage_offsets)), but there are $nes0 sets"))
+        all(>=(0), stage_offsets) || throw(ArgumentError("stage_offsets must be ≥ 0"))
+        0 in stages && throw(ArgumentError("stage_offsets requires stages without 0"))
+        println(io, "stage_offsets=", collect(stage_offsets), " (set k uses stage n + offsets[k]; the function space differs from plain FC)"); flush(io)
+    end
     for n in _stage_range(stages)
-        gen, basis = _stage_basis(rule, hdgen, es, gen, n, symmetry)
+        if stage_offsets === nothing
+            gen, basis = _stage_basis(rule, hdgen, es, gen, n, symmetry)
+        else
+            while ngen < n + maximum(stage_offsets)
+                ngen += 1
+                gen, chain[ngen] = _stage_basis(rule, hdgen, es, gen, ngen, symmetry)
+            end
+            par = _set_parents(es, nes0)
+            basis = Key[t for k in 1:nes0 for t in chain[n + stage_offsets[k]] if par[t[6]] == k]
+        end
         basis = _prefix_order(ordprev, basis); ordprev = basis      # previous functions first, in their previous order
         iswarm = n in warm
         (n in stages || iswarm) || continue
@@ -225,16 +273,37 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
         # d is a power of s = r₁ + r₂ if split, otherwise of σ = r₁ + r₂ + βσ r₁₂ (the dependence expansion uses that variable)
         drop_exact && ((basis, nexact) = exact_independent(basis, es, xsym, Lc; c2=logvar.w2, c12=logvar.split ? 0.0 : logvar.βσ))
         Mdim = _symdim(xsym, basis, es, Lc)
-        need = max(_matrix_gb(T, Mdim), _build_gb(T, Mdim))
+        sp = spill === :auto ? (canspill ? _auto_spill(T, Mdim, max_mem_gb, ooc_budget_gb) : :none) : spill
+        oocb = _ooc_budget(sp, T, Mdim, max_mem_gb, ooc_budget_gb, spill === :auto)
+        need = _need_gb(sp, T, Mdim, oocb)
+        ooc = sp === :HSL ? OOCSolve(String(spill_dir), oocb, spill_evict ? :cache : :rss) : nothing
+        spill_dirs = sp === :none ? (nothing, nothing) : (String(spill_dir), sp in (:HS, :HSL) ? String(spill_dir) : nothing)
         if need > max_mem_gb
-            println(io, @sprintf("stop: stage n=%d has M=%d and needs about %.3g GB in %s (max_mem_gb=%.3g GB)", n, Mdim, need,
-                                 T === BigFloat ? "BigFloat $(precision(BigFloat)) bits" : string(T), max_mem_gb))
+            println(io, @sprintf("stop: stage n=%d has M=%d and needs about %.3g GB in %s%s (max_mem_gb=%.3g GB)", n, Mdim, need,
+                                 T === BigFloat ? "BigFloat $(precision(BigFloat)) bits" : string(T),
+                                 sp === :none ? "" : " even with spill=:$sp", max_mem_gb))
             flush(io); return results
+        end
+        if sp !== :none
+            dneed = _disk_gb(sp, T, Mdim, nstates); davail = Base.Filesystem.diskstat(spill_dir).available / 1e9
+            if dneed > 0.9 * davail
+                println(io, @sprintf("stop: stage n=%d with spill=:%s needs about %.0f GB in %s (%.0f GB free); choose a larger spill_dir", n, sp,
+                                     dneed, spill_dir, davail))
+                flush(io); return results
+            end
+            spill === :auto && !iswarm && println(io, @sprintf("spill=auto: stage n=%d (M=%d) would need about %.3g GB in RAM (max_mem_gb=%.3g GB) → :%s (about %.3g GB, disk %.3g GB)",
+                                                               n, Mdim, _need_gb(:none, T, Mdim, 0.0), max_mem_gb, sp, need, dneed))
+            if sp === :HSL && !iswarm && solver isa CholeskyInverseIteration && Eprev !== nothing
+                solver.factor_S && println(io, "hint: with spill=:HSL, factor_S=false in CholeskyInverseIteration saves the factorization of S ",
+                                           "(same E; loses smin and the check that S is positive definite)")
+                solver.etol_rel == 0 && println(io, "hint: with spill=:HSL each inverse iteration reads three matrices; etol_rel=1e-6 stops once E ",
+                                                "changes by less than 1e-6 of the previous stage's decrease (2–3 iterations)")
+            end
         end
         # carry the previous factor over if the leading block is the previous basis and the extra matrix fits
         if fac !== nothing
             mprev = fac.L.M; fgb = sympacked_elbytes(fac.L.prec) * mprev * (mprev + 1) / 2 / 1e9
-            usable = reuse_factor && Mdim == length(basis) && length(basis) > mprev && view(basis, 1:mprev) == fackeys &&
+            usable = reuse_factor && sp !== :HSL && Mdim == length(basis) && length(basis) > mprev && view(basis, 1:mprev) == fackeys &&
                      fac.L.prec == _bits(T) && Eprev !== nothing
             # The old σ is farther from the new E; the per-iteration contraction is (E − σ)/gap, so the iteration count grows as
             # 1/log(contraction). With a gap of 1e-3|E|, skip the reuse if it would need more than 1.33× the iterations of the usual σ.
@@ -272,10 +341,17 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
         H, S, C = loaded === nothing ? assemble_projected(symmetry, hd, ctx, es, basis; ntasks=ntasks, progress=progress, io=io,
                                                                     packed=packed === nothing ? T === BigFloat : packed,
                                                                     release_cache=context === nothing && n == maximum(stages),
-                                                                    dscale=dsc) : loaded
+                                                                    spill_dirs=spill_dirs, dscale=dsc) : loaded
         loaded === nothing && checkpoint && !iswarm && _save_checkpoint(outdir, n, basis, es, H, S, C, cptag)
         D = dsc === nothing ? nothing : dsc[]
         normalize && D === nothing && ((H, S, D) = diagonal_normalize(H, S))
+        # D is the normalizing diagonal (H, S are already normalized), nothing without normalization
+        on_matrices === nothing || iswarm || on_matrices((; n=n, H=H, S=S, D=D, hd=hd, ctx=ctx, es=es, basis=basis, symmetry=symmetry,
+                                                         ntasks=ntasks, io=io))
+        if sp !== :none && H isa SymPacked        # sync the pages touched by the assembly and drop them (moves a loaded checkpoint to disk)
+            spill!(H, spill_dirs[1]; evict=spill_evict); spill_evict ? evict!(H) : release_pages!(H)
+            sp in (:HS, :HSL) && (spill!(S, spill_dirs[2]; evict=spill_evict); spill_evict ? evict!(S) : release_pages!(S))
+        end
         _release!(size(S, 1))                     # release assembly scratch before solving
         t1 = time(); c1 = cputime()
         # If the precision can still be raised, a failed Cholesky path does not run the fallback (its result would be discarded).
@@ -286,7 +362,7 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
         # Carry the factor to the next stage (packed BigFloat, no projection, ground state only, more stages to come).
         # dedup = true drops some previous keys at the next stage, so the leading block would differ: print a hint once instead.
         dd = rule isa FCRule && rule.dedup && rule.collect === :monomial
-        kp0 = reuse_factor && solver isa CholeskyInverseIteration && T === BigFloat && H isa SymPacked && C === nothing &&
+        kp0 = reuse_factor && solver isa CholeskyInverseIteration && T === BigFloat && H isa SymPacked && C === nothing && sp !== :HSL &&
               nstates == 1 && n < maximum(stages)
         if kp0 && dd && !ddnote[] && solver.ozaki_min <= size(S, 1)
             println(io, "hint: FCRule(dedup=false) lets the next stage reuse this factorization (it spans the same space)")
@@ -294,7 +370,7 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
         end
         kp = kp0 && !dd ? Ref{Any}(nothing) : nothing
         fac !== nothing && C !== nothing && (fac = nothing)
-        okw = solver isa CholeskyInverseIteration ? (; reuse=fac, keep=kp) : (;)
+        okw = solver isa CholeskyInverseIteration ? (; ooc=ooc, reuse=fac, keep=kp) : (;)
         fac = nothing; fackeys = Key[]
         sol = skipfb ? solve(solver, H, S; σ0=Eprev, δ0=dEprev, nofallback=true, okw...) : solve(solver, H, S; σ0=Eprev, δ0=dEprev, okw...)
         okw = (;)                                 # drop the reference to the previous factor
@@ -317,11 +393,12 @@ function run_fc(sys::ThreeBody, es0::ExponentSets;
                 append!(tst, fill((time() - te) / (nstates - 1), nstates - 1))
             else
                 _release!(size(S, 1))
-                work = _work_like(S)
+                work = _work_like(S, ooc)
                 for j in 2:nstates
                     te = time()
                     d = dEprevs === nothing || length(dEprevs) < j ? nothing : dEprevs[j]
-                    push!(sols, solve_excited(solver isa PivotedSubset ? solver.inner : solver, H, S, sols; σ0=Eprevs[j], δ0=d, work=work))
+                    push!(sols, solve_excited(solver isa PivotedSubset ? solver.inner : solver, H, S, sols; σ0=Eprevs[j], δ0=d,
+                                              work=work, ooc=ooc))
                     push!(tst, time() - te)
                 end
                 work = nothing
@@ -480,9 +557,42 @@ _elem_bytes(::Type{T}) where {T} = T === BigFloat ? 56 + precision(BigFloat) ÷ 
 const _MEM_FACTOR = 2.2
 _matrix_gb(::Type{T}, M::Integer) where {T} = _MEM_FACTOR * Float64(M)^2 * _elem_bytes(T) / 1e9
 _default_mem_gb() = 0.5 * Sys.total_memory() / 1e9
+
+# RAM (GB) per storage. Solving keeps 3 (:none), 2 (:H) or 1 (:HS) matrices, i.e. 1, 2/3, 1/3 of _matrix_gb; :HSL the Cholesky budget and
+# scratch. In RAM the left-looking Cholesky also keeps the residues of L. No storage goes below the assembly peak `_build_gb`.
+function _need_gb(sp::Symbol, ::Type{T}, M::Integer, oocb::Real) where {T}
+    solve = sp === :none ? _matrix_gb(T, M) : sp === :H ? _matrix_gb(T, M) * 2 / 3 : sp === :HS ? _matrix_gb(T, M) / 3 :
+            oocb / 1e9 + _matrix_gb(T, M) * 0.2 / _MEM_FACTOR
+    sp === :HSL || (solve += _crt_left_gb(T, M, T === BigFloat ? precision(BigFloat) : HighPrecisionLinearAlgebra.nbits_of(T)))
+    max(solve, _build_gb(T, M))
+end
+"GB of one packed lower triangle."
+_packed_gb(::Type{T}, M::Integer) where {T} = Float64(M) * (M + 1) / 2 * (T === BigFloat ? HighPrecisionLinearAlgebra.sympacked_elbytes(precision(BigFloat)) : sizeof(T)) / 1e9
+"Disk space (GB): one matrix for :H, two for :HS, three for :HSL plus one for excited states."
+_disk_gb(sp::Symbol, ::Type{T}, M::Integer, nstates::Int) where {T} =
+    _packed_gb(T, M) * (sp === :H ? 1 : sp === :HS ? 2 : sp === :HSL ? 3 + (nstates > 1) : 0)
+"""
+Budget (bytes) of the out-of-core Cholesky: `ooc_budget_gb` if positive; with spill = :auto half of what `max_mem_gb` leaves (between 1/16 and
+one matrix); otherwise 1/8 of a matrix.
+"""
+function _ooc_budget(sp::Symbol, ::Type{T}, M::Integer, max_mem_gb::Real, ooc_budget_gb::Real, auto::Bool) where {T}
+    sp === :HSL || return 0.0
+    ooc_budget_gb > 0 && return 1e9 * ooc_budget_gb
+    one = 1e9 * _packed_gb(T, M)
+    auto || return one / 8
+    clamp(0.5e9 * (max_mem_gb - _matrix_gb(T, M) * 0.2 / _MEM_FACTOR), one / 16, one)
+end
+"First storage whose estimate fits max_mem_gb (:none → :H → :HS → :HSL); :HSL if none does (the caller then stops)."
+function _auto_spill(::Type{T}, M::Integer, max_mem_gb::Real, ooc_budget_gb::Real) where {T}
+    for sp in (:none, :H, :HS)
+        _need_gb(sp, T, M, 0.0) <= max_mem_gb && return sp
+    end
+    :HSL
+end
+
 "Peak of the assembly (GB): element table, integral memory, Hφ; c·M^1.5 bounds measurements for BigFloat (0 for other types)."
 _build_gb(::Type{T}, M::Integer) where {T} = T === BigFloat ? _BUILD_C[] * Float64(M)^1.5 / 1e9 : 0.0
-const _BUILD_C = Ref(10930.0)
+const _BUILD_C = Ref(10930.0)    # tests set it to 0 so that the solve estimate alone chooses the storage
 
 # Precision wall. After removing exact dependencies S is positive definite in exact arithmetic, so a failing Cholesky or an
 # unconverged residual means near dependence (λmin of S reached eps·M). λmin decreases by a nearly constant ratio per stage,
@@ -687,22 +797,62 @@ end
 default_symmetry(sys::ThreeBody) = exchange_order(sys) === nothing ? NoSymmetry() : Exchange(+1)
 
 """
-    run_fc(sys; kwargs...)
+    default_sets(sys; symmetry, nstates=1, L=0, unnatural=false) -> (es, rule, inrange)
 
-Default mode: exponent sets (`default_exponents`) and symmetry (`default_symmetry`) from the system, printed first. Other
-keywords as in `run_fc(sys, es; ...)` (`stages` defaults to 1:3).
+Exponent sets used by `run_fc(sys)`, the first that applies:
+1. `theory_sets` for two-electron atoms with Z ≥ 2 (:thK13; for the highest requested root, ground and excited states);
+2. `set_rule` for ground states with L = 0 inside its tested range (H⁻, Ps⁻, muonic molecules, …; :v2–:v7);
+3. `default_exponents`, two sets from the hydrogen-like decays (:simple), when no rule is known for the system.
+`inrange` tells whether the system lies in the range where the rule was tested (false for :simple).
 """
-function run_fc(sys::ThreeBody; symmetry=nothing, io::IO=stdout, kwargs...)
+function default_sets(sys::ThreeBody; symmetry::Symmetry=default_symmetry(sys), nstates::Int=1, L::Int=0, unnatural::Bool=false)
+    sysi, _, π = orient(sys, nothing, symmetry; io=devnull)       # exponents in internal numbering, returned in input numbering
+    back(es) = permute(es, _inverse(π))
+    if !unnatural && symmetry isa Exchange && _two_electron_atom(sysi)
+        trip = symmetry.sign < 0
+        th = theory_sets(sysi; n=nstates + max(L, Int(trip)), L=L, spin=trip ? :triplet : :singlet)
+        return (es=back(th.es), rule=th.rule, inrange=th.inrange)
+    end
+    if !unnatural && L == 0 && nstates == 1 && !(symmetry isa Exchange && symmetry.sign < 0)
+        r = try set_rule(sysi; symmetry=symmetry) catch e; e isa ArgumentError ? nothing : rethrow() end
+        r === nothing || !r.inrange || r.w2 !== nothing || return (es=back(r.es), rule=r.family, inrange=true)
+    end
+    (es=back(default_exponents(sysi)), rule=:simple, inrange=false)
+end
+
+# Two electrons and a much heavier nucleus with integer Z ≥ 2, attractive hydrogen-like pairs with particle 3
+function _two_electron_atom(sys::ThreeBody)
+    m1, m2, m3 = (parse(Float64, x) for x in sys.masses)
+    m1 == m2 && m3 >= 1000 * m1 || return false
+    κ = _hydrogenic_decay(sys, 1)
+    (κ === nothing || _hydrogenic_decay(sys, 2) === nothing) && return false
+    Z = κ / (isfinite(m3) ? m1 * m3 / (m1 + m3) : m1)
+    round(Int, Z) >= 2 && abs(Z - round(Z)) < 1e-6 && _hydrogenic_pair(pair_potentials(sys)[1][1]) !== nothing
+end
+
+"""
+    run_fc(sys; sets=:rule, kwargs...)
+
+Default mode: exponent sets (`default_sets`) and symmetry (`default_symmetry`) from the system, printed first. `sets=:simple` uses the two
+sets of `default_exponents` instead. Other keywords as in `run_fc(sys, es; ...)` (`stages` defaults to 1:3).
+"""
+function run_fc(sys::ThreeBody; symmetry=nothing, sets::Symbol=:rule, io::IO=stdout, kwargs...)
     sym = symmetry === nothing ? default_symmetry(sys) : symmetry
-    sysi, _, π = orient(sys, nothing, sym; io=devnull)            # exponents in internal numbering, passed back in input numbering
-    es = permute(default_exponents(sysi), _inverse(π))
-    κ = [_hydrogenic_decay(sysi, i) for i in 1:2]
-    println(io, "default mode: exponents α=", es.α, " β=", es.β, " γ=0 (from hydrogen-like decays κ=",
-            [k === nothing ? "none→1" : round(k; sigdigits=6) for k in κ], "), symmetry ", sym isa Exchange ? "exchange(+)" : "none")
-    r = run_fc(sys, es; symmetry=sym, io=io, merge((; auto_precision=true), kwargs)...)
-    println(io, "next: more stages (stages=1:5), optimize exponents (auto_exponents, optimize_exponents)",
+    d = _default_sets(sys, sym, sets; kwargs...)
+    println(io, "default mode: exponents α=", d.es.α, " β=", d.es.β, " γ=", d.es.γ, ", symmetry ",
+            sym isa Exchange ? "exchange($(sym.sign < 0 ? "−" : "+"))" : "none")
+    println(io, "exponent sets: ", d.rule === :simple ? "two simple sets" * (sets === :simple ? "" : " (no rule for this system; auto_basis or auto_exponents can find better ones)") :
+            "rule $(d.rule)" * (d.inrange ? "" : " (outside the range where the rule was tested)"))
+    r = run_fc(sys, d.es; symmetry=sym, io=io, merge((; auto_precision=true), kwargs)...)
+    println(io, "next: more stages (stages=1:5)", d.rule === :simple ? ", optimize exponents (auto_exponents, optimize_exponents)" : "",
             _logvar_hint(sys, sym, get(kwargs, :logvar, LogVariable())))
     r
+end
+function _default_sets(sys, sym, sets::Symbol; nstates::Int=1, L::Int=0, unnatural::Bool=false, kwargs...)
+    sets === :rule && return default_sets(sys; symmetry=sym, nstates=nstates, L=L, unnatural=unnatural)
+    sets === :simple || throw(ArgumentError("sets must be :rule or :simple"))
+    sysi, _, π = orient(sys, nothing, sym; io=devnull)
+    (es=permute(default_exponents(sysi), _inverse(π)), rule=:simple, inrange=false)
 end
 
 # The default log variable stays ln(r₁+r₂) (one-dimensional kernels for any exponents); ln(r₁+r₂+r₁₂) changes the function
@@ -714,8 +864,7 @@ function _logvar_hint(sys::ThreeBody, sym::Symmetry, lv::LogVariable)
 end
 
 "Size estimate of the default mode (same exponent sets and symmetry as `run_fc(sys)`)."
-function count_basis(sys::ThreeBody; symmetry=nothing, kwargs...)
+function count_basis(sys::ThreeBody; symmetry=nothing, sets::Symbol=:rule, kwargs...)
     sym = symmetry === nothing ? default_symmetry(sys) : symmetry
-    sysi, _, π = orient(sys, nothing, sym; io=devnull)
-    count_basis(sys, permute(default_exponents(sysi), _inverse(π)); symmetry=sym, kwargs...)
+    count_basis(sys, _default_sets(sys, sym, sets; kwargs...).es; symmetry=sym, kwargs...)
 end

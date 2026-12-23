@@ -1,7 +1,7 @@
 name = "ThreeBodyFC"
 uuid = "1869996a-39bd-4d03-8762-515c9d8689da"
 authors = ["Satoshi Mitsui", "Shuhei Ohno"]
-version = "0.1.0"
+version = "0.1.1"
 
 [deps]
 GenericLinearAlgebra = "14197337-ba66-59df-a3e3-ca00e7dcff7a"
@@ -16,6 +16,7 @@ HighPrecisionLinearAlgebra = {url = "https://github.com/JuliaFewBody/HighPrecisi
 
 [compat]
 GenericLinearAlgebra = "0.4"
+HighPrecisionLinearAlgebra = "0.1.5"
 LinearAlgebra = "1"
 MultiFloats = "2, 3"
 Printf = "1"

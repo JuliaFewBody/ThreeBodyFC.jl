@@ -21,7 +21,10 @@ r = run_fc(he; stages=1:5, reference="-2.903724377034119598311159245194404446696
 display(r)
 ```
 
-Start Julia with threads (`julia -t 16`).
+`run_fc(sys)` chooses the exponent sets from the system and prints the choice: `theory_sets` for two-electron atoms with Z ≥ 2 (ground and
+excited states), `set_rule` for the ground states of H⁻, Ps⁻, muonic molecules and similar systems, and otherwise two simple sets
+(`sets=:simple`). Pass your own `ExponentSets` as the second argument, or search for better ones with `auto_basis` (hours for a
+converged search). Start Julia with threads (`julia -t 16`).
 
 ## Main functions
 
@@ -30,11 +33,11 @@ Start Julia with threads (`julia -t 16`).
 | Systems | `ThreeBody`, `coulomb`, `PowerTerm`, `ExpTerm` |
 | Bases | `ExponentSets`, `LogVariable`, `NewLog`, `gaussian_r12`, `FCRule`, `Exchange`, `NoSymmetry` |
 | Solving | `run_fc` (also `L ≥ 1`, `nstates` for excited states), `count_basis` |
-| Choosing exponents | `auto_basis`, `auto_exponents`, `auto_form`, `set_rule`, `late_greedy`, `optimize_exponents` |
+| Choosing exponents | `default_sets`, `theory_sets`, `set_rule`, `auto_basis`, `auto_exponents`, `auto_form`, `late_greedy`, `optimize_exponents` |
 | Results | `load_results`, `load_wavefunction`, `compare` |
 | Expectation values | `expectation`, `expectation_quad`, `variance`, `temple`, `distribution` |
 
-Relativistic, fine-structure and QED corrections and the Bethe logarithm are in `ThreeBodyFC.Experimental` (not yet optimized; the interface may change).
+Relativistic, fine-structure and QED corrections, the Bethe logarithm, and resonances by complex rotation (`complex_rotation`) are in `ThreeBodyFC.Experimental` (not yet optimized; the interface may change).
 
 ## Development
 

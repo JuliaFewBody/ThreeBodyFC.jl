@@ -37,8 +37,8 @@ end
 
 - `restol`: acceptance threshold of the residual ‖Hc − ESc‖/(‖Hc‖ + |E|‖Sc‖) (never stricter than √eps of the working
   precision); otherwise `fallback` is used.
-- `ozaki_min`: for M ≥ ozaki_min, Cholesky and triangular solves use Ozaki-scheme dgemms (`chol_lower_ozaki!`);
-  below it the persistent-worker `chol_lower_persist!`. `typemax(Int)` disables it.
+- `ozaki_min`: for M ≥ ozaki_min, Cholesky and triangular solves use Ozaki-scheme products (left-looking
+  `chol_lower_crt_left!`, or right-looking `chol_lower_ozaki!` if memory is short); below it the persistent-worker `chol_lower_persist!`. `typemax(Int)` disables it.
 - `dense_max`: largest M for the dense fallbacks (full eigendecomposition, pivoted Cholesky); larger problems fail instead.
 - `factor_S = false`: with the previous stage's energy, skip the Cholesky of S (only used to check positive definiteness and
   to estimate its smallest eigenvalue `smin`, which then becomes NaN). E and the wave function are unchanged.
@@ -98,38 +98,77 @@ end
 
 function _residual(H, S, E, c)
     Hc = symv!(similar(c), H, c); Sc = symv!(similar(c), S, c)
-    Float64(norm(Hc - E * Sc) / (norm(Hc) + abs(E) * norm(Sc)))
+    _residual_from(Hc, Sc, E)
 end
+_residual_from(Hc, Sc, E) = Float64(norm(Hc - E * Sc) / (norm(Hc) + abs(E) * norm(Sc)))
 
 # The non-Cholesky solvers work on dense matrices.
 solve(s::Union{PivotedSubset,CanonicalCut}, H::SymPacked, S::SymPacked; kw...) = solve(s, Matrix(H), Matrix(S); kw...)
 _dense(A) = A
 _dense(P::SymPacked) = Matrix(P)
-_chol_fn(oz::Bool) = oz ? chol_lower_ozaki! : chol_lower_persist!
+
+"""
+    OOCSolve(dir, budget, evict)
+
+How `run_fc(…; spill=:HSL)` solves: the Cholesky storage (factor of S, then H − σS) is also a file in `dir`, factored
+out of core within `budget` bytes of RAM (`chol_lower_ozaki_ooc!`, bit-identical to the right-looking `chol_lower_ozaki!`).
+`evict` is `:rss` (drop used pages from the process, keep them in the page cache) or `:cache` (drop them from the cache too).
+"""
+struct OOCSolve
+    dir::String
+    budget::Float64
+    evict::Symbol
+end
+"""
+Ozaki-scheme Cholesky (M ≥ ozaki_min): the left-looking `chol_lower_crt_left!` (2–3 times faster than the right-looking
+`chol_lower_ozaki!`, equal up to rounding). It keeps the residues of L, so `chol_lower_ozaki!` is used when these would take
+more than half of the free memory, or for element types other than BigFloat and MultiFloat.
+"""
+function _chol_oz!(A::AbstractMatrix{T}; kw...) where {T}
+    T <: Union{BigFloat,MultiFloat} || return chol_lower_ozaki!(A; kw...)
+    1e9 * _crt_left_gb(T, size(A, 1), HighPrecisionLinearAlgebra._nbits(A)) < 0.5 * Sys.free_memory() ?
+        chol_lower_crt_left!(A; kw...) : chol_lower_ozaki!(A; kw...)
+end
+"GB of the residues of L in the left-looking Cholesky (M²/2 × number of primes × 8 B; primes below 2^52 with IFMA, about 2^23 with dgemm)."
+function _crt_left_gb(::Type{T}, M::Integer, bits::Integer) where {T}
+    T <: Union{BigFloat,MultiFloat} || return 0.0
+    lk = ceil(Int, log2(max(M, 2))); B = bits + lk + 8
+    Float64(M)^2 / 2 * cld(2B + lk + 3, has_ifma() ? 51 : 22) * 8 / 1e9
+end
+_chol_fn(oz::Bool, ::Nothing) = oz ? _chol_oz! : chol_lower_persist!
+_chol_fn(oz::Bool, o::OOCSolve) = oz ? (A -> chol_lower_ozaki_ooc!(A; budget=o.budget, evict=o.evict)) : chol_lower_persist!
+_factor_like(S, ::Nothing) = fresh(S)
+function _factor_like(S::SymPacked, o::OOCSolve)
+    L = SymPacked(size(S, 1); precision=S.prec, dir=o.dir, evict=o.evict === :cache)
+    copyto!(L, S); o.evict === :cache ? evict!(L) : release_pages!(L)
+    L
+end
+_factor_like(S, o::OOCSolve) = throw(ArgumentError("spill = :HSL requires packed BigFloat matrices (SymPacked)"))
 
 # `nofallback = true`: if the Cholesky path fails, return method = :cholesky_failed (E = NaN) without running the fallback
 # (used by auto_precision, which re-solves at higher precision anyway).
 # `reuse = (L, σ)`: factor of H − σS of the previous stage (its leading block equals the current one); the same σ is used,
 # the old factor is copied and only the rest is factored.
 # `keep = Ref{Any}()`: on success, receives (L=, σ=, reused=) of this stage for the next stage's `reuse`.
-# Both apply only with Ozaki-scheme factorization (M ≥ ozaki_min) and a previous energy.
+# Both apply only with Ozaki-scheme factorization (M ≥ ozaki_min) in RAM (no `ooc`) and a previous energy.
 function solve(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}; σ0=nothing, δ0=nothing,
-               nofallback::Bool=false, reuse=nothing, keep=nothing) where {T}
+               nofallback::Bool=false, ooc::Union{Nothing,OOCSolve}=nothing, reuse=nothing, keep=nothing) where {T}
     oz = size(H, 1) >= s.ozaki_min
     tol = max(s.restol, sqrt(Float64(eps(T))))             # reachable in the working precision
-    r = _solve_chol(H, S, σ0, s.maxit, oz, δ0; factor_S=s.factor_S, etol_rel=s.etol_rel, restol=tol, reuse=reuse, keep=keep)
+    r = _solve_chol(H, S, σ0, s.maxit, oz, δ0; ooc=ooc, factor_S=s.factor_S, etol_rel=s.etol_rel, restol=tol, reuse=reuse, keep=keep)
     if r isa Symbol
         why = String(r)
     else
-        E, c, nit, conv, smin, mre = r
-        res = _residual(H, S, E, c)
+        E, c, nit, conv, smin, prods, mre = r
+        # with matrices on disk, use the last H c and S c of the iteration instead of reading H and S again
+        res = prods === nothing ? _residual(H, S, E, c) : _residual_from(prods[1], prods[2], E)
         # Without a previous energy, P = L⁻¹HL⁻ᵀ is formed, and with an ill-conditioned S its rounding limits the residual.
         # Re-solve once by factoring H − σS directly with σ just below the E found (σ = E − 2δ0, δ0 = 1000 × residual).
         if σ0 === nothing && conv && isfinite(Float64(E))
-            r2 = _solve_chol(H, S, E, s.maxit, oz, 1e3 * res * max(abs(Float64(E)), 1.0); factor_S=s.factor_S, restol=tol)
+            r2 = _solve_chol(H, S, E, s.maxit, oz, 1e3 * res * max(abs(Float64(E)), 1.0); ooc=ooc, factor_S=s.factor_S, restol=tol)
             if !(r2 isa Symbol)
-                E2, c2, nit2, conv2 = r2
-                res2 = _residual(H, S, E2, c2)
+                E2, c2, nit2, conv2, _, prods2, _ = r2
+                res2 = prods2 === nothing ? _residual(H, S, E2, c2) : _residual_from(prods2[1], prods2[2], E2)
                 if conv2 && res2 < res
                     E, c, conv, res = E2, c2, conv2, res2
                     nit += nit2
@@ -236,14 +275,14 @@ factorization proves σ lies below the lowest state not lifted, so the result is
 path fails, the dense eigendecomposition (`canonical_roots`) is used.
 """
 function solve_excited(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}, lower::Vector{Solution{T}};
-                       σ0, δ0=nothing, work=nothing) where {T}
+                       σ0, δ0=nothing, work=nothing, ooc::Union{Nothing,OOCSolve}=nothing) where {T}
     k = length(lower) + 1
     why = "lower_not_cholesky"
     if isfinite(σ0) && all(l -> l.method === :cholesky || l.method === :cholesky_lift, lower)
-        chol! = _chol_fn(size(H, 1) >= s.ozaki_min)
+        chol! = _chol_fn(size(H, 1) >= s.ozaki_min, ooc)
         X = reduce(hcat, [l.c for l in lower])
         E1 = lower[1].E
-        work === nothing && (work = _work_like(S))
+        work === nothing && (work = _work_like(S, ooc))
         δ = δ0 === nothing || !(δ0 > 0) ? 1e-6 : 2 * Float64(δ0)
         why = "shift_not_below_E$k"
         for _ in 1:6
@@ -278,8 +317,9 @@ end
 solve_excited(s::Solver, H, S, lower; kw...) = _with_note(canonical_roots(H, S, length(lower) + 1)[end], "excited:canonical")
 
 "Scratch storage shaped like S (distinct elements for dense BigFloat)."
-_work_like(S::SymPacked) = SymPacked(size(S, 1); precision=S.prec)
-_work_like(S::AbstractMatrix) = fresh(S)
+_work_like(S::SymPacked, ooc=nothing) = ooc === nothing ? SymPacked(size(S, 1); precision=S.prec) :
+    SymPacked(size(S, 1); precision=S.prec, dir=ooc.dir, evict=ooc.evict === :cache)
+_work_like(S::AbstractMatrix, ooc=nothing) = fresh(S)
 
 const _REFINE_ROUNDS = 6
 
@@ -310,13 +350,13 @@ function _smin_estimate(L::AbstractMatrix{T}; maxit::Int=30, rtol::Float64=1e-2)
 end
 
 function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz::Bool=false, δ0=nothing;
-                     factor_S::Bool=true, etol_rel::Float64=0.0, restol::Float64=1e-30, reuse=nothing, keep=nothing) where {T}
-    chol! = _chol_fn(oz)
+                     ooc::Union{Nothing,OOCSolve}=nothing, factor_S::Bool=true, etol_rel::Float64=0.0, restol::Float64=1e-30, reuse=nothing, keep=nothing) where {T}
+    chol! = _chol_fn(oz, ooc)
     trsm! = oz ? trsm_lower_ozaki! : ltri_solve!
     if !factor_S && σ0 !== nothing
-        L = _work_like(S); smin = NaN               # only storage for H − σS (overwritten by lowest_eig_si)
+        L = _work_like(S, ooc); smin = NaN               # only storage for H − σS (overwritten by lowest_eig_si)
     else
-        L = fresh(S)
+        L = _factor_like(S, ooc)
         chol!(L) || return :S_not_positive_definite
         tril!(L)
         smin = _smin_estimate(L)
@@ -327,7 +367,8 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         # not positive definite (σ above E₁), σ is lowered. H − σS is built in the storage of S's factor.
         δ = δ0 === nothing || !(δ0 > 0) ? 1e-6 : 2 * Float64(δ0)
         etol = etol_rel > 0 && δ0 !== nothing && δ0 > 0 ? T(etol_rel * Float64(δ0)) : nothing
-        canfac = oz && L isa SymPacked                     # factors can be reused across stages
+        pr = ooc === nothing ? nothing : Ref{Any}(nothing)      # receives (H c, S c) when the matrices are on disk
+        canfac = oz && ooc === nothing && L isa SymPacked      # factors can be reused across stages
         canfac || (reuse = nothing; keep = nothing)
         # a factor whose σ was moved up during the rounds is not handed on (it may lie above the next stage's E)
         _keep!(r, m, σin) = keep === nothing || r[5] != σin || (keep[] = (L=L, σ=r[5], reused=m))
@@ -336,13 +377,13 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         if reuse !== nothing && reuse.L isa SymPacked && reuse.L.prec == L.prec && reuse.L.M < size(L, 1)
             m = reuse.L.M; first = Ref(true)
             chr!(A) = first[] ? (first[] = false; copy_leading!(A, reuse.L); chol!(A; done=m)) : chol!(A)
-            r = lowest_eig_si(H, S, reuse.σ; chol! = chr!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol)
+            r = lowest_eig_si(H, S, reuse.σ; chol! = chr!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
             σr = reuse.σ; reuse = nothing
-            r === nothing || (_keep!(r, m, σr); return (r[1], r[2], r[3], r[4], smin, m))
+            r === nothing || (_keep!(r, m, σr); return (r[1], r[2], r[3], r[4], smin, pr === nothing ? nothing : pr[], m))
         end
         for _ in 1:6
-            r = lowest_eig_si(H, S, T(σ0) - T(δ); chol! = chol!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol)
-            r === nothing || (_keep!(r, 0, T(σ0) - T(δ)); return (r[1], r[2], r[3], r[4], smin, 0))
+            r = lowest_eig_si(H, S, T(σ0) - T(δ); chol! = chol!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
+            r === nothing || (_keep!(r, 0, T(σ0) - T(δ)); return (r[1], r[2], r[3], r[4], smin, pr === nothing ? nothing : pr[], 0))
             δ *= 100
         end
         return :shift_not_below_E1
@@ -354,7 +395,7 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
     e = eigen(Symmetric(P64), 1:1)
     σc, v0, δ = e.values[1], e.vectors[:, 1], max(1e-9, maximum(abs, P64) * 1e-12)
     A = nothing; σ = T(σc) - T(δ)
-    chold! = _chol_fn(oz)
+    chold! = _chol_fn(oz, nothing)
     for _ in 1:6
         A = _shifted_chol(P, σ, chold!)
         A === nothing || break
@@ -389,5 +430,5 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         A = Anew
     end
     c = lt_solve!(fresh(v), L)                    # c = L⁻ᵀ v
-    (E, c, nit, conv, smin, 0)
+    (E, c, nit, conv, smin, nothing, 0)
 end
