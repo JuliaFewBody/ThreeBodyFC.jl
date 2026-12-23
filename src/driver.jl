@@ -95,6 +95,10 @@ function _stage_basis(rule, hd, es, gen, n, symmetry)
     b, b
 end
 
+# Excited states start from `start_energies` while a state's last decrease is above _ROUGH_DE·|E| and M ≤ _ROUGH_MAX_M.
+const _ROUGH_DE = 1e-7
+const _ROUGH_MAX_M = 8000
+
 """
     run_fc(sys, es; stages, T, rule, engine, logvar, symmetry, solver, normalize, reference, io, ndigits, ...)
 
@@ -394,7 +398,12 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 append!(tst, fill((time() - te) / (nstates - 1), nstates - 1))
             else
                 known = Eprevs !== nothing && length(Eprevs) >= nstates
-                g = known ? nothing : start_energies(solver, H, S, nstates)
+                # While the energies still change much from stage to stage, the previous ones are poor shifts (over 100
+                # iterations per state); Float64 eigenvalues of P are better and cheap for such small M.
+                rough = known && size(S, 1) <= _ROUGH_MAX_M && (dEprevs === nothing || length(dEprevs) < nstates ||
+                        any(j -> !(abs(dEprevs[j]) <= _ROUGH_DE * abs(Eprevs[j])), 2:nstates))
+                g = known && !rough ? nothing : start_energies(solver, H, S, nstates)
+                rough && g !== nothing && length(g.E) >= nstates && (known = false)
                 σs = known ? Eprevs : g === nothing ? T[] : T.(g.E)
                 _release!(size(S, 1))
                 work = _work_like(S, ooc)
