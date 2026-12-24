@@ -92,8 +92,8 @@ Choose exponent sets (α, β, γ) one at a time at stage `n` (greedy).
   `nstates` energies.
 - Gain of a set = decrease of the objective ÷ increase of the symmetrized dimension M. Stop when it falls below the gain of raising
   the stage n → n+1 with the current sets, or at `maxsets` sets.
-- Candidates that do not take the Cholesky path in the working precision (Wide256 by default) are re-solved in BigFloat
-  `bigbits` bits.
+- Candidates that do not take the Cholesky path in the working precision (Wide256 by default) are re-solved with more
+  bits: the first of `bigbits`, 2`bigbits`, 4`bigbits` above the working precision that succeeds (Wide512, Wide1024 by default).
 - `budget = M_b`: instead of stopping, raise the stage and compare candidates again, until M at stage n+1 reaches M_b or `maxsets`.
   The decision is always the local gain at the current M (no extrapolation).
 - `exhaustive = false` (default): evaluate the coarse representatives of each candidate class, then refine around the top three
@@ -138,8 +138,8 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
     ctx = get(kw, :auto_precision, false) ? nothing :
           IntegralContext(get(kw, :T, Wide256), get(kw, :engine, KernelQuadrature(get(kw, :T, Wide256))), get(kw, :logvar, LogVariable());
                           kernel_cap=cache_cap, elem_cap=cache_cap)
-    # Candidates whose S is intractable in the working precision are re-solved in BigFloat bigbits bits
-    ctxbig = Ref{Any}(Dict{Int,Any}()); nbig = Ref(0)          # BigFloat contexts per bit count
+    # Candidates whose S is intractable in the working precision are re-solved in more bits
+    ctxbig = Ref{Any}(Dict{Int,Any}()); nbig = Ref(0)          # contexts per bit count
     # candidate evaluation raises the precision by its own rule (to share the integral memory between candidates); run_fc's
     # automatic raise is used only when auto_precision = true is passed (ctx = nothing)
     kwr = (; (k => v for (k, v) in pairs(kwargs) if k != :auto_precision)...)
@@ -157,11 +157,11 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
         GC.gc(); l2 = Base.gc_live_bytes() / 2^30
         sz(c) = c === nothing ? 0.0 : (Base.summarysize(c.store.shards) + Base.summarysize(c.elems.shards) + Base.summarysize(c.angys.shards) +
                                        Base.summarysize(c.dpows.shards) + Base.summarysize(c.epsgs.shards)) / 2^30
-        @printf(io, "    [memory] eval %d: kernels/elements/angys/dpows/epsgs/monos/abgrids = %s (BigFloat %s), memory size %.2f + %.2f GB, live %.2f → after GC %.2f → after dropping thread refs %.2f GB, RssAnon %.2f GB\n",
+        @printf(io, "    [memory] eval %d: kernels/elements/angys/dpows/epsgs/monos/abgrids = %s (more bits %s), memory size %.2f + %.2f GB, live %.2f → after GC %.2f → after dropping thread refs %.2f GB, RssAnon %.2f GB\n",
                 nevall[], cnt(ctx), join([cnt(c) for c in values(ctxbig[])], ","), sz(ctx), sum(sz, values(ctxbig[]); init=0.0), l0, l1, l2, rss); flush(io)
     end
     # (set collection, stage) that did not take the Cholesky path in the working precision. A superset at a stage ≥ that one contains
-    # the same principal submatrix (λmin only decreases), so it will not either: skip the working-precision attempt and use BigFloat
+    # the same principal submatrix (λmin only decreases), so it will not either: skip the working-precision attempt and use more bits
     # directly (the working-precision result was discarded anyway).
     x4fail = Tuple{Set{NTuple{3,Float64}},Int}[]
     nskip = Ref(0)
@@ -188,19 +188,21 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
                 # if the re-solve does not take the Cholesky path either, double the bits (up to 4×); never accept a non-Cholesky
                 # result (energies can come out far below the true E when the precision is insufficient)
                 kb = (; (k => v for (k, v) in pairs(kwr) if !(k in (:T, :engine)))...)
-                b = bigbits; rb = nothing
-                while true
-                    rb = setprecision(BigFloat, b) do
-                        c = get!(() -> IntegralContext(BigFloat, KernelQuadrature(BigFloat), get(kw, :logvar, LogVariable());
+                rb = nothing
+                for b in (bigbits, 2bigbits, 4bigbits)
+                    Tb = _raised_type(get(kw, :T, Wide256), b)
+                    b <= _bits(get(kw, :T, Wide256)) && continue
+                    rb = setprecision(BigFloat, Tb === BigFloat ? b : precision(BigFloat)) do
+                        c = get!(() -> IntegralContext(Tb, KernelQuadrature(Tb), get(kw, :logvar, LogVariable());
                                                        kernel_cap=cache_cap, elem_cap=cache_cap), ctxbig[], b)
                         v = run_fc(sys, mk(ps); stages=m:m, nstates=nstates, symmetry=sym, io=devnull, context=c, threshold=th,
-                                   auto_precision=false, T=BigFloat, engine=KernelQuadrature(BigFloat), kb...)
+                                   auto_precision=false, T=Tb, engine=KernelQuadrature(Tb), kb...)
                         isempty(v) ? nothing : v[end]
                     end
-                    (rb !== nothing && clean(rb)) && break
-                    b >= 4bigbits && return nothing
-                    b *= 2
+                    rb !== nothing && clean(rb) && break
+                    rb = nothing
                 end
+                rb === nothing && return nothing
                 rb
             else
                 r1
@@ -465,7 +467,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
         istail = length(c) == 1 && any(t -> same(c[1], t) || c[1] == t, extra)
         lab = length(c) == 1 ? @sprintf("(%.6g, %.6g, %.6g)", c[1]...) :
               @sprintf("family of %d (%.6g, %.6g, %.6g) … (%.6g, %.6g, %.6g)", length(c), c[1]..., c[end]...)
-        @printf(io, "  + %s%s  E=%s  M=%d  gain %.3e  gain of raising the stage %.3e  (%d evals / %d candidates%s, %d re-solved in BigFloat (%d skipped the working precision), %d tail candidates, %d at the floor (ties by E), %.0f min)\n",
+        @printf(io, "  + %s%s  E=%s  M=%d  gain %.3e  gain of raising the stage %.3e  (%d evals / %d candidates%s, %d re-solved with more bits (%d skipped the working precision), %d tail candidates, %d at the floor (ties by E), %.0f min)\n",
                 lab, istail ? " tail" : "", join([@sprintf("%.12f", e) for e in cur.Es], " "), cur.M, g, sg, nev,
                 length(cands), prunenote, nbig[] - nbig0, nskip[] - nskip0, length(extra), nfloor[], (time() - tround) / 60); flush(io)
     end
@@ -976,13 +978,13 @@ One Gaussian set (e^{−α(r₁+r₂)} e^{−η(r₁₂−Re)²}, `gaussian_r12`
 integrals have no logarithm and α = β).
 """
 function auto_gaussr(sys::ThreeBody, es::ExponentSets; nm::Int=4, s::Int=4, n::Int=s + 4, logvar::LogVariable=LogVariable(),
-                     rule=FCRule(), symmetry=default_symmetry(sys), io::IO=stdout, kwargs...)
+                     rule=FCRule(), symmetry=default_symmetry(sys), T::Type=Wide256, io::IO=stdout, kwargs...)
     _gauss_pair_ok(sys, symmetry) || throw(ArgumentError("auto_gaussr: needs exchange symmetry (identical pair at input 1, 2) or particle 3 lighter than 1, 2 (NoSymmetry)"))
-    kw = (; (k => v for (k, v) in pairs(kwargs) if !(k in (:logvar, :rule, :stages, :io, :outdir, :T)))...)
+    kw = (; (k => v for (k, v) in pairs(kwargs) if !(k in (:logvar, :rule, :stages, :io, :outdir)))...)
     # the run_fc calls below print to devnull, so print the warning about non-binary exponents here
     bw = binary_warning(es); bw === nothing || println(io, "  warning: ", bw)
     d = mktempdir()
-    t = @elapsed r0 = run_fc(sys, es; stages=1:nm, logvar=logvar, rule=rule, symmetry=symmetry, T=BigFloat, io=devnull, outdir=d, kw...)
+    t = @elapsed r0 = run_fc(sys, es; stages=1:nm, logvar=logvar, rule=rule, symmetry=symmetry, T=T, io=devnull, outdir=d, kw...)
     wf = load_wavefunction(d, nm)
     bits = max(768, 3 * precision(BigFloat)); m = nothing
     while true
@@ -1002,10 +1004,10 @@ function auto_gaussr(sys::ThreeBody, es::ExponentSets; nm::Int=4, s::Int=4, n::I
     grule = FCRule(seeds=[(0, 0, 0, 0, 0)], jmax=0, dmin=-2)
     bin(x) = round(x * 2.0^20) / 2.0^20
     mk(x) = gaussian_r12(bin(x[1]), bin(x[2]), bin(x[3]))
-    t = @elapsed o = optimize_exponents(sys, s, x0; make_es=mk, step=0.1, tol=2e-3, maxeval=100, rule=grule, symmetry=symmetry, T=BigFloat, io=devnull, kw...)
+    t = @elapsed o = optimize_exponents(sys, s, x0; make_es=mk, step=0.1, tol=2e-3, maxeval=100, rule=grule, symmetry=symmetry, T=T, io=devnull, kw...)
     @printf(io, "  tuned by the energy of stage %d (%d evaluations, %.0f s) → (α, η, Re) = (%.4g, %.4g, %.4g)\n", s, length(o.evals), t, o.x...); flush(io)
     ges = mk(o.x)
-    t = @elapsed r = run_fc(sys, ges; stages=1:n, rule=grule, symmetry=symmetry, T=BigFloat, io=devnull, kw...)
+    t = @elapsed r = run_fc(sys, ges; stages=1:n, rule=grule, symmetry=symmetry, T=T, io=devnull, kw...)
     st = [(q.n, q.Msolved - q.nexact, _tobig(q.E)) for q in r]
     @printf(io, "  stages 1..%d (%.0f s): %s\n", n, t, join([@sprintf("n=%d Meff=%d E=%s", q[1], q[2], fmt(q[3], 20)) for q in st], "  ")); flush(io)
     (es=ges, rule=grule, x0=x0, x=o.x, stages=st, base=base, mom=(R1, v))

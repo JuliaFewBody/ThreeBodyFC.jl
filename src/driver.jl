@@ -113,9 +113,9 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
 - `drop_exact = true`: remove exact linear dependencies from σ = r₁ + r₂ by integer arithmetic before assembly (the span is
   unchanged; `StageResult.nexact` counts them). When the smallest eigenvalue of S (`r.solution.smin`) approaches eps·M of
   the working precision, the near dependence will exhaust the working precision at the next stage.
-- `auto_precision = true`: instead of warning, re-solve the remaining stages in BigFloat (bits extrapolated from λmin; kernels
-  in BigFloat too). The working precision does not change the result, so this is automatic. Bits are capped at `max_bits`
-  (1024 by default); a stage that fails at the cap stops the run.
+- `auto_precision = true`: instead of warning, re-solve the remaining stages, kernels included, in more bits (extrapolated from λmin):
+  in `Wide512` or `Wide1024`, or in BigFloat above that or with `T = BigFloat`. The working precision does not change the result, so this
+  is automatic. Bits are capped at `max_bits` (1024 by default); a stage that fails at the cap stops the run.
 - `jump_ratio`: if E suddenly drops by more than this multiple of the previous decrease, a spurious eigenvalue is suspected
   and the stage is re-solved once with twice the bits; if that gives the same, the run stops.
 - `max_mem_gb`: stages whose matrices (about `_MEM_FACTOR` = 2.2 × M² elements) would exceed it are not assembled.
@@ -231,16 +231,17 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     # Excited states without previous energies: solve lower stages first as warm-up (otherwise the first requested stage
     # starts from P = L⁻¹HL⁻ᵀ, two extra M³ solves). Only the starting point of the iteration changes, so this is automatic.
     warm = (nstates > 1 && E0 === nothing && _retry_stage == 0) ? [m for m in _stage_range(stages) if 1 <= m < minimum(stages)] : Int[]
-    # Re-solve the remaining stages `rest` in BigFloat with `bits` bits (kernels in BigFloat). `retry` is the stage that hit the wall.
+    # Re-solve the remaining stages `rest` with `bits` bits in the type Tn (kernels too). `retry` is the stage that hit the wall.
     function _rerun(rest, bits, retry)
+        Tn = _raised_type(T, bits)
         if context === nothing           # the integral memory so far is not reused; release it first
             Integrals._clear!(ctx.store); Integrals._clear!(ctx.tables); Integrals._clear!(ctx.elems)
         end
         _release!()
-        setprecision(BigFloat, bits) do
-            run_fc(sys, es0; stages=rest, T=BigFloat, rule=rule, engine=KernelQuadrature(BigFloat), logvar=logvar,
+        setprecision(BigFloat, Tn === BigFloat ? bits : precision(BigFloat)) do
+            run_fc(sys, es0; stages=rest, T=Tn, rule=rule, engine=KernelQuadrature(Tn), logvar=logvar,
                    symmetry=symmetry, solver=solver, normalize=normalize, reference=reference, io=io, ndigits=ndigits,
-                   ntasks=ntasks, outdir=outdir === nothing ? nothing : joinpath(outdir, "bigfloat_$bits"),
+                   ntasks=ntasks, outdir=outdir === nothing ? nothing : joinpath(outdir, _raised_name(Tn, bits)),
                    checkpoint=checkpoint, resume=resume, packed=packed,
                    save_wavefunction=save_wavefunction, progress=progress, drop_exact=drop_exact, auto_precision=true,
                    nstates=nstates, threshold=th, _order=order, _retry_stage=retry, L=L, seed_components=seed_components, unnatural=unnatural,
@@ -333,7 +334,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 what = isfinite(lo) && isfinite(hi) ? @sprintf("diagonal magnitudes 1e%.0f to 1e%.0f", lo, hi) : "non-finite or zero diagonal"
                 if auto_precision && bits <= max_bits
                     println(io, "stage n=$n: ", what, " outside the exponent range of $T (about 1e$(_MAG_LO) to 1e$(_MAG_HI)); ",
-                            "switching to BigFloat $bits bits with BigFloat kernels")
+                            "switching to ", _raised_label(_raised_type(T, bits), bits))
                     flush(io)
                     more = _rerun([m for m in stages if m >= n], bits, 0)
                     return StageResult[results; more]
@@ -469,9 +470,9 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                     "still drops unusually after raising the precision (not a precision problem; suspect the elements or amplification by near dependence" * binhint * ")" :
                     "drops unusually and " * (auto_precision ? "cannot be re-solved at the cap max_bits=$max_bits" : "auto_precision=false") *
                     " (suspected spurious eigenvalue" * binhint * ")") :
-                    "failed and " * (!auto_precision ? "auto_precision=false (BigFloat $(curbits) bits)" :
-                                     !drop_exact ? "drop_exact=false (BigFloat $(curbits) bits)" :
-                                     "the precision cannot be raised beyond max_bits=$max_bits (BigFloat $(curbits) bits); raise max_bits or use fewer exponent sets") *
+                    "failed and " * (!auto_precision ? "auto_precision=false ($(curbits) bits)" :
+                                     !drop_exact ? "drop_exact=false ($(curbits) bits)" :
+                                     "the precision cannot be raised beyond max_bits=$max_bits ($(curbits) bits); raise max_bits or use fewer exponent sets") *
                     # the elements have no more digits than the kernels, so raising only the working precision does not help
                     (_kernel_eps(ctx.engine) > 0 && isfinite(sminprev) && sminprev < 1e9 * _kernel_eps(ctx.engine) ?
                      @sprintf("; the previous smallest eigenvalue of S, %.1e, is near the kernel precision (%.1e): use engine=KernelQuadrature(BigFloat)", sminprev, _kernel_eps(ctx.engine)) : ""))
@@ -481,12 +482,13 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
             cur = curbits
             if hit
                 λlast = NaN
-                bits = 64 * ceil(Int, 2cur / 64)
+                bits = T <: WideFloat ? 64 * (2cur ÷ 65) : 64 * ceil(Int, 2cur / 64)      # 261, 521 → 512, 1024
             else
                 ratio = isfinite(sminprev) && sminprev > sol.smin ? sol.smin / sminprev : 1e-11
                 λlast = sol.smin * ratio^(maximum(rest) - n)
                 digits = -log10(λlast) + log10(8 * Msolve) + 20
-                bits = max(64 * ceil(Int, digits * log2(10) / 64), cur + 64)
+                step = T === BigFloat ? 64 : 1
+                bits = max(step * ceil(Int, digits * log2(10) / step), cur + 64)
             end
             if bits > max_bits
                 println(io, "  estimated $bits bits exceed max_bits=$max_bits; using $max_bits",
@@ -494,8 +496,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 bits = max_bits
             end
             hit && !iswarm && pop!(results)
-            println(io, "raising the precision: stages n=$(join(rest, ",")) in BigFloat $bits bits (about $(floor(Int, bits * log10(2))) digits) ",
-                    "with BigFloat kernels (", hit ? "wall hit at this stage, doubling the bits)" : "extrapolated smallest eigenvalue of S $(@sprintf("%.1e", λlast)))")
+            println(io, "raising the precision: stages n=$(join(rest, ",")) in ", _raised_label(_raised_type(T, bits), bits), " (", hit ? "wall hit at this stage, doubling the bits)" : "extrapolated smallest eigenvalue of S $(@sprintf("%.1e", λlast)))")
             logvar.split && println(io, "  note: the angular grid of the split log variable is validated to 1e-63")
             flush(io)
             more = _rerun(rest, bits, hit ? n : 0)
@@ -564,6 +565,16 @@ function _magnitude_probe(hd, ctx, es, basis::Vector{Key}, ntasks::Int)
     minimum(vals), maximum(vals)
 end
 
+"""
+Type with at least `bits` bits that replaces the working type T: `Wide256`, `Wide512`, `Wide1024`, above that BigFloat. T = BigFloat stays.
+"""
+_raised_type(::Type{T}, bits::Integer) where {T} =
+    T === BigFloat || bits > precision(Wide1024) ? BigFloat : bits <= precision(Wide256) ? Wide256 : bits <= precision(Wide512) ? Wide512 : Wide1024
+_raised_name(::Type{WideFloat{D}}, _) where {D} = "Wide$(52(D - 1) - 4 * ((D - 1) ÷ 5))"         # Wide256, Wide512, Wide1024
+_raised_name(::Type{BigFloat}, bits) = "bigfloat_$bits"
+_raised_label(::Type{Tn}, bits) where {Tn} = Tn === BigFloat ? "BigFloat $bits bits (about $(floor(Int, bits * log10(2))) digits)" :
+    "$(_raised_name(Tn, bits)) (about $(floor(Int, precision(Tn) * log10(2))) digits)"
+
 # Memory estimates: H, S and the Cholesky storage take about 1.5·M² elements, 2.2·M² with heap overhead. A BigFloat element is
 # 56 + bits/8 bytes.
 _elem_bytes(::Type{T}) where {T} = T === BigFloat ? 56 + precision(BigFloat) ÷ 8 : sizeof(T)
@@ -618,7 +629,8 @@ _kernel_eps(_) = 0.0
 function _precision_wall(sol::Solution, sminprev::Float64, ::Type{T}, n::Int, M::Int, drop_exact::Bool;
                          warn::Bool=true, engine=nothing) where {T}
     drop_exact || return false
-    hint = T === BigFloat ? "raise setprecision(BigFloat, …)" : T === Wide256 ? "use T=Wide512" : "use T=BigFloat (with setprecision)"
+    hint = T === BigFloat ? "raise setprecision(BigFloat, …)" : T <: WideFloat && precision(T) >= precision(Wide1024) ? "use T=BigFloat (with setprecision)" :
+           "use T=$(_raised_name(_raised_type(T, 2 * (_bits(T) - 1)), 0))"
     T === BigFloat && _kernel_eps(engine) > Float64(eps(T)) &&
         (hint = "the kernel quadrature has fewer digits (elements to ~$(@sprintf("%.0e", _kernel_eps(engine)))), so raising only the working precision does not help; use engine=KernelQuadrature(BigFloat) (automatic with auto_precision=true)")
     ε = Float64(eps(T))

@@ -67,21 +67,22 @@ end
 Wave function of stage n: basis keys, exponent sets, coefficients c on the raw basis, E, particle order `order` and total
 angular momentum `L`. ψ = Σ_i c_i r₁^A r₂^B r₁₂^C σ^d (ln σ)^j exp(−α_k r₁ − β_k r₂ − γ_k r₁₂) in internal distances; internal
 particle a is input particle `order[a]`. Stages re-solved at higher precision (`auto_precision`) are searched in
-`outdir/bigfloat_<bits>/`. With `nstates > 1`, `state = k` reads the k-th state from the bottom.
+`outdir/Wide512/`, `outdir/Wide1024/` or `outdir/bigfloat_<bits>/`. With `nstates > 1`, `state = k` reads the k-th state from the bottom.
 """
 function load_wavefunction(outdir, n; state::Int=1)
     kind = state == 1 ? "wf" : "wf$state"
     f = _stagefile(outdir, n, kind)
     isfile(f) && return deserialize(f)
-    # stages re-solved at higher precision are written under outdir/bigfloat_<bits>/ (possibly nested); prefer the most bits
-    for sub in sort(filter(d -> startswith(d, "bigfloat_") && isdir(joinpath(outdir, d)), readdir(outdir));
-                    by=d -> parse(Int, d[10:end]), rev=true)
+    # stages re-solved at higher precision are written under outdir/Wide<bits>/ or outdir/bigfloat_<bits>/ (possibly nested); prefer the most bits
+    raised = r"^(?:bigfloat_|Wide)(\d+)$"
+    for sub in sort(filter(d -> occursin(raised, d) && isdir(joinpath(outdir, d)), readdir(outdir));
+                    by=d -> parse(Int, match(raised, d)[1]), rev=true)
         g = _stagefile(joinpath(outdir, sub), n, kind)
         isfile(g) && return deserialize(g)
         w = try load_wavefunction(joinpath(outdir, sub), n; state=state) catch; nothing end
         w === nothing || return w
     end
-    throw(SystemError("no wave function for stage n=$n (state $state) in $outdir or its bigfloat_* subdirectories", 2))
+    throw(SystemError("no wave function for stage n=$n (state $state) in $outdir or its subdirectories of higher precision", 2))
 end
 
 """

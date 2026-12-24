@@ -827,12 +827,12 @@ end
 @ts "quadrature working type from the coefficient magnitudes" begin
     setprecision(BigFloat, 320) do
         @test quad_type((c=[big"1e10", big"-3e9"],)) == Float64x3
-        @test quad_type((c=[big"1e40"],)) == Float64x4
-        @test quad_type((c=[big"1e45"],)) == BigFloat
-        @test quad_type((c=[big"1e10"],); floor=Float64x4) == Float64x4
+        @test quad_type((c=[big"1e40"],)) == Wide256
+        @test quad_type((c=[big"1e80"],)) == Wide512
+        @test quad_type((c=[big"1e10"],); floor=Float64x4) == Wide256
         @test_logs (:warn, r"not enough") ThreeBodyFC._resolve_quad_type(Float64x3, (c=[big"1e40"],))
         @test_logs ThreeBodyFC._resolve_quad_type(Float64x4, (c=[big"1e40"],))
-        @test_logs (:warn, r"setprecision") quad_type((c=[big"1e80"],))   # 266 + 64 > 320
+        @test_logs (:warn, r"setprecision") quad_type((c=[big"1e300"],)) == BigFloat   # 997 + 64 > 1041, 320
     end
 end
 
@@ -1321,4 +1321,44 @@ end
     r = run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)), es; stages=1:3, nstates=6, symmetry=Exchange(1), io=devnull)
     @test all(s -> s.method === :cholesky_lift && s.converged, r[end].states[2:end])
     @test issorted([s.E for s in r[end].states])
+end
+
+@ts "the precision is raised to the wide types" begin
+    R = ThreeBodyFC._raised_type
+    @test (R(Float64x4, 256), R(Wide256, 320), R(Wide256, 521), R(Wide512, 1024), R(Wide1024, 2048), R(BigFloat, 512)) ==
+          (Wide256, Wide512, Wide512, Wide1024, BigFloat, BigFloat)
+    # nearly equal sets: Wide256 fails at stage 4, which is solved again in Wide512
+    sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); b = [1.75, 1.7578125, 1.765625]; io = IOBuffer(); d = mktempdir()
+    es = ExponentSets(b, copy(b), [0.0, 0.0078125, 0.015625])
+    r = run_fc(sys, es; stages=1:4, symmetry=Exchange(1), io=io, outdir=d)
+    @test occursin("in Wide512", String(take!(io))) && r[end].E isa Wide512 && r[end].solution.method === :cholesky
+    x = setprecision(() -> run_fc(sys, es; stages=4:4, symmetry=Exchange(1), T=BigFloat, io=devnull), BigFloat, 640)
+    @test abs(BigFloat(r[end].E) - x[1].E) < 1e-70
+    wf = load_wavefunction(d, 4)
+    @test isdir(joinpath(d, "Wide512")) && eltype(wf.c) == Wide512
+    v = expectation(sys, wf, [TotalEnergy()])[1]            # in the digits of the run, not of precision(BigFloat)
+    @test v isa BigFloat && precision(v) == precision(Wide512) && abs(v - BigFloat(wf.E; precision=521)) < 1e-90
+end
+
+@ts "tables with a Gaussian: slow decay, large α − β" begin
+    I = ThreeBodyFC.Integrals
+    rel(x, y) = maximum(isnan(a) && isnan(b) ? 0.0 : Float64(abs(BigFloat(a) / BigFloat(b) - 1)) for (a, b) in zip(x.Q, y.Q))
+    setprecision(BigFloat, 400) do
+        for (a, b, c, η, p, m, q) in ((0.25, 1.75, -0.125, 0.0, (0, 4), 5, (-3, 6)), (30.0, 0.5, 0.25, 0.001, (1, 6), 9, (-4, 5)))
+            t = I.gauss_table3(Wide256, a, b, c, η, p, m, q)
+            @test rel(t, I.gauss_table3(BigFloat, a, b, c, η, p, m, q)) < 1e-77 && t.h > 1e-3
+        end
+        @test rel(I.gauss_table(Wide256, 40.0, -39.5, 0.01, (0, 8), (-6, 6)), I.gauss_table(BigFloat, 40.0, -39.5, 0.01, (0, 8), (-6, 6))) < 1e-77
+        # E₁ against MPFR on both sides of the change from the series to the continued fraction
+        W = Wide512; k = I._GaussConst{11}(1.0, 0.0, -1, 420)
+        for x0 in (1e-20, 0.5, 15.0, 19.0, 21.0, 150.0, 900.0)
+            xs = [W(x0) * (1 + W(l) / 23) for l in 0:7]; x = I.WideVec{11}(I.join_lanes(ntuple(l -> xs[l].c, 8)))
+            v = I._e1(k, x, log(x) + I.WideVec(k.lna_γ), exp(-x))
+            @test all(1:8) do l
+                e = BigFloat(; precision=600); y = BigFloat(-xs[l]; precision=600)
+                ccall((:mpfr_eint, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Base.MPFR.MPFRRoundingMode), e, y, Base.MPFR.MPFRRoundNearest)
+                abs(BigFloat(v[l]; precision=600) / -e - 1) < 1e-110
+            end
+        end
+    end
 end

@@ -1,7 +1,7 @@
 name = "ThreeBodyFC"
 uuid = "1869996a-39bd-4d03-8762-515c9d8689da"
 authors = ["Satoshi Mitsui", "Shuhei Ohno"]
-version = "0.1.4"
+version = "0.1.5"
 
 [deps]
 GenericLinearAlgebra = "14197337-ba66-59df-a3e3-ca00e7dcff7a"

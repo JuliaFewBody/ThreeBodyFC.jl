@@ -226,16 +226,22 @@ function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::
 end
 
 """
-    expectation(sys, wf, ops; T=BigFloat, logvar=LogVariable(), engine=nothing, ntasks) -> Vector{T}
+    expectation(sys, wf, ops; T=nothing, logvar=LogVariable(), engine=nothing, ntasks) -> Vector
 
 Expectation values of the operators `ops` (`Observable`s) for the saved wave function `wf` (`load_wavefunction(outdir, n)`).
 `sys` is the system passed to `run_fc` (input numbering); `DistancePower` uses the input numbering (converted with `wf.order`).
-Pass the same `logvar` as the run (it is not stored in the wave function file). The working precision is `T` (for BigFloat set
-`setprecision` at least to that of the run). Checks: `TotalEnergy()` reproduces `wf.E`; for pure Coulomb systems
+Pass the same `logvar` as the run (it is not stored in the wave function file). The working type is `T`; by default the
+values are BigFloat, computed with the bits of the run or `precision(BigFloat)`, whichever is more. With `T = BigFloat` set
+`setprecision` at least to that of the run. Checks: `TotalEnergy()` reproduces `wf.E`; for pure Coulomb systems
 `PotentialEnergy()` / `TotalEnergy()` = 2 (virial theorem, up to the non-optimality of the exponents).
 """
-function expectation(sys::ThreeBody, wf, ops::AbstractVector{<:Observable}; T::Type=BigFloat, logvar::LogVariable=LogVariable(),
+function expectation(sys::ThreeBody, wf, ops::AbstractVector{<:Observable}; T::Union{Type,Nothing}=nothing, logvar::LogVariable=LogVariable(),
                      engine=nothing, ntasks::Int=Threads.nthreads(), _norm::Bool=false)
+    if T === nothing
+        Tn = _raised_type(Wide256, max(precision(BigFloat), eltype(wf.c) <: Union{WideFloat,BigFloat} ? maximum(precision, wf.c) : 0))
+        v = expectation(sys, wf, ops; T=Tn, logvar=logvar, engine=engine, ntasks=ntasks, _norm=_norm)
+        return Tn === BigFloat ? v : BigFloat[BigFloat(x; precision=precision(Tn)) for x in v]
+    end
     π = hasproperty(wf, :order) ? wf.order : (1, 2, 3)
     sysi = π == (1, 2, 3) ? sys : permute(sys, π)
     es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
@@ -875,13 +881,13 @@ const _QUAD_MARGIN = 64
     quad_type(wf; margin=64, floor=Float64x3) -> Type
 
 Working type of the pointwise evaluation ψ = Σ c_k φ_k. The coefficients grow with the stage and the pointwise sum cancels
-their magnitude, so the type is the smallest (floor → Float64x4 → BigFloat) keeping `margin` bits after the cancellation. The
+their magnitude, so the type is the smallest of `floor`, Wide256, Wide512, Wide1024 and BigFloat keeping `margin` bits after the cancellation. The
 absolute pointwise error ~eps·max|c|·max|φ| is nearly uniform, so the relative error is largest where ψ is small (tails).
 For BigFloat, a warning is printed if the current `precision(BigFloat)` is not enough.
 """
 function quad_type(wf; margin::Int=_QUAD_MARGIN, floor::Type=Float64x3)
     need = ceil(Int, log2(Float64(maximum(abs, wf.c)))) + margin
-    for T in (Float64x3, Float64x4)
+    for T in (Float64x3, Wide256, Wide512, Wide1024)          # Wide256 is faster than Float64x4
         _mantissa_bits(T) >= _mantissa_bits(floor) && _mantissa_bits(T) >= need && return T
     end
     precision(BigFloat) < need && @warn "quadrature type: BigFloat precision $(precision(BigFloat)) is not enough for the coefficient cancellation (log₂ max|c| + $margin = $need bits); raise setprecision(BigFloat, …)"
@@ -904,7 +910,7 @@ Expectation values of operators that element integrals cannot form (`P4`, `Lapla
 allowed. `P4` and `InverseSquare` are mass independent. `DistancePower` is accepted (to check the quadrature against the
 closed-form `expectation`). `LaplacianProduct`, `Retardation`, `EnergyMinusVSquared` are parts of the formulas for two-electron
 atoms (particle 3 infinitely heavy). Check convergence with two values of N. The working type T defaults (`nothing`) to an
-automatic choice from the coefficient magnitudes (`quad_type`: Float64x3 → Float64x4 → BigFloat).
+automatic choice from the coefficient magnitudes (`quad_type`: Float64x3 → Wide256 → Wide512 → Wide1024 → BigFloat).
 """
 function expectation_quad(sys::ThreeBody, wf, ops::AbstractVector; logvar::LogVariable=LogVariable(), N::Int=50,
                           T::Union{Type,Nothing}=nothing, coords=:perimetric)
