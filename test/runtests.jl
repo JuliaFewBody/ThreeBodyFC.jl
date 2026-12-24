@@ -269,6 +269,23 @@ end
                       all(v[J+1] == element!(ElementCache{BigFloat}(), c2, A, B, 0, D, J, 1.3, 0.7, 0.2) for J in 0:2)
                   end for A in 0:1, B in 0:1, D in (-2, 1))
     end
+    for bits in (256, 500)                        # BigFloat: together per table and one at a time, against a rule with more bits
+        B = BigFloat; I = ThreeBodyFC.Integrals; ρ = (0.3, 7.5, 402.1)
+        Ns = [(κ, Nu, Nv, Nw) for κ in (0, 3) for Nu in (0, 2, 7) for Nv in (0, 3) for Nw in (0, 5) if Nu + Nv + Nw > κ + 1]
+        r = setprecision(() -> [ThreeBodyFC.kernels(KernelQuadrature(B), B, N..., B.(ρ)..., B(2), B(0.75)) for N in Ns], B, bits + 100)
+        setprecision(B, bits) do
+            e = KernelQuadrature(B); st = IntegralContext(B, e, LogVariable()).store
+            items = [((N..., reinterpret.(Int, ρ)...), (N..., B.(ρ)...)) for N in Ns]
+            redo = I._kernels_batch!(st, e, items, B(2), 3, 0, B(0.75))
+            @test length(redo) < length(items)
+            got = Dict(kv for sh in st.shards for kv in sh)
+            for (i, N) in enumerate(Ns)
+                k = ThreeBodyFC.kernels(e, B, N..., B.(ρ)..., B(2), B(0.75))
+                @test all(abs(k[j] - r[i][j]) <= 8 * eps(B) * (abs(r[i][j]) + r[i][1]) for j in 1:3)
+                @test get(got, items[i][1], k) == k
+            end
+        end
+    end
     sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); lv = LogVariable()
     hd = HamiltonianData(sys, lv, T); es = ExponentSets([1.8, 1.8], [1.8, 0.45], [0.0, 0.0])
     basis = Key[(A, B, C, 0, j, k, 0) for A in 0:1, B in 0:1, C in 0:1, j in 0:1, k in 1:2][:]

@@ -20,8 +20,7 @@ module Integrals
 using MultiFloats
 using Printf
 using WideFloats: WideFloats, WideFloat, WideVec, WideVector, groups, loadgroup, storegroup!
-using HighPrecisionLinearAlgebra: mpfr_powi!, mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_mul_2si!, mpfr_set!, mpfr_ptr, PackedMatrix
-using HighPrecisionLinearAlgebra: _el, free!
+using HighPrecisionLinearAlgebra: mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_set!
 
 export KernelEngine, KernelQuadrature, kernels, IntegralContext, ElementCache, element!, element_split!, elements_upto!,
        prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_range
@@ -57,8 +56,8 @@ s ∈ ±(b ln 2 + 35) (truncation below 2^{−b} e^{−20}). The margin 100 in h
 (about 2^{m−1} h^{−(m−1)} for a pole of order m). The discretization error is estimated per kernel and the step refined if
 needed (`kernels` halves it; the assembly prefetch refines by quarter octaves). `cut` drops nodes below e^{−cut} of the peak;
 the peak and the kept range are found with Float64 shadows and only that range is computed (the log of the integrand
-is concave in s, so the kept nodes form one interval). Except for BigFloat, tables and sums use a `WideFloat` with at least 45
-bits more than `Q`, eight nodes at a time. One table per (ρu, ρv, ρw, c_w) is shared.
+is concave in s, so the kept nodes form one interval). Tables and sums use a `WideFloat` with at least 45 bits more than `Q`,
+eight nodes at a time. One table per (ρu, ρv, ρw, c_w) is shared.
 """
 struct KernelQuadrature{Q} <: KernelEngine
     h::Float64
@@ -90,17 +89,17 @@ describe(io::IO, e::KernelQuadrature{Q}) where {Q} =
     @printf(io, "kernel=quadrature Q=%s h=%.6g s=[%.1f,%.1f] cut=%.1f tol=e^%.0f maxlevel=%d\n",
             Q, e.h, e.slo, e.shi, e.cut, e.logtol, e.maxlevel)
 
-struct _KQTable{Q,V<:AbstractVector}     # V: Vector{BigFloat}, or WideVector for the other types (`_kq_vector`)
+struct _KQTable{Q,V<:WideVector}
     h::Float64      # step (s_i = slo + (i−1)h exactly)
-    s::V; lnu::V; lnv::V; lnw::V
+    s::V; lnu::V; lnv::V; lnw::V             # lnu, lnv, lnw are empty for BigFloat
     s64::Vector{Float64}; lnu64::Vector{Float64}; lnv64::Vector{Float64}; lnw64::Vector{Float64}
-    # BigFloat only: t and 1/(ρu+t), 1/(ρv+t), 1/(ρw+c_w t) (the integrand is built from products of powers; exp in MPFR allocates and is 54× slower)
+    # BigFloat only: t and 1/(ρu+c_u t), 1/(ρv+t), 1/(ρw+c_w t) (the integrand is built from products of powers)
     t::V; iu::V; iv::V; iw::V
 end
-_kq_vector(::Type{BigFloat}) = Vector{BigFloat}
+_kq_vector(::Type{BigFloat}) = WideVector{cld(precision(BigFloat) + 45, 52) + 1}       # the size follows the precision at run time
 _kq_vector(::Type{Float64}) = WideVector{3}
 _kq_vector(::Type{MultiFloat{Float64,N}}) where {N} = WideVector{N + 2}
-_kq_tabletype(::Type{Q}) where {Q} = _KQTable{Q,_kq_vector(Q)}
+_kq_tabletype(::Type{Q}) where {Q} = Q === BigFloat ? _KQTable{Q} : _KQTable{Q,_kq_vector(Q)}
 
 "A value of the extended type as a WideFloat (exact), and back."
 _towide(::Type{W}, x::MultiFloat) where {W<:WideFloat} = sum(W, x._limbs)
@@ -139,39 +138,33 @@ function _kq_table(e::KernelQuadrature{Q}, ρu, ρv, ρw, cw, level::Int=0, cu=1
     tb::_kq_tabletype(Q)
 end
 
-# node values are built by all threads (thousands of exp and log per table)
-function _kq_build(e::KernelQuadrature{BigFloat}, ρu::BigFloat, ρv::BigFloat, ρw::BigFloat, cw::BigFloat, h::Float64, cu::BigFloat=one(BigFloat))
-    u1 = isone(cu)
-    n = round(Int, (e.shi - e.slo) / h) + 1
-    s, t, lnu, lnv, lnw, iu, iv, iw = (Vector{BigFloat}(undef, n) for _ in 1:8)
-    @sync for c in Iterators.partition(1:n, cld(n, 4Threads.nthreads()))
-        Threads.@spawn for i in c
-            si = BigFloat(e.slo) + (i - 1) * BigFloat(h); ti = exp(si)
-            u, v, w = u1 ? ρu + ti : ρu + cu * ti, ρv + ti, ρw + cw * ti
-            s[i] = si; t[i] = ti; lnu[i] = log(u); lnv[i] = log(v); lnw[i] = log(w)
-            iu[i] = inv(u); iv[i] = inv(v); iw[i] = inv(w)
-        end
-    end
-    _KQTable{BigFloat,Vector{BigFloat}}(h, s, lnu, lnv, lnw, Float64.(s), Float64.(lnu), Float64.(lnv), Float64.(lnw), t, iu, iv, iw)
-end
-function _kq_build(e::KernelQuadrature{Q}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q=one(Q)) where {Q}
-    V = _kq_vector(Q); W = eltype(V)
+# node values are built by all threads
+_kq_build(e::KernelQuadrature{Q}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q=one(Q)) where {Q} = _kq_build(e, _kq_vector(Q), ρu, ρv, ρw, cw, h, cu)
+function _kq_build(e::KernelQuadrature{Q}, ::Type{V}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q) where {Q,V}
+    W = eltype(V); pow = Q === BigFloat
     n = 8cld(round(Int, (e.shi - e.slo) / h) + 1, 8)        # whole groups of eight, so that every number in the tables is a node
-    s, lnu, lnv, lnw = (V(undef, n) for _ in 1:4)
+    s = V(undef, n)
+    lnu, lnv, lnw = (V(undef, pow ? 0 : n) for _ in 1:3); t, iu, iv, iw = (V(undef, pow ? n : 0) for _ in 1:4)
     s64, lnu64, lnv64, lnw64 = (Vector{Float64}(undef, n) for _ in 1:4)
     pu, pv, pw, ku, kw = map(x -> WideVec(_towide(W, x)), (ρu, ρv, ρw, cu, cw))
     @sync for c in Iterators.partition(1:groups(s), cld(groups(s), 4Threads.nthreads()))
         Threads.@spawn for g in c
-            i0 = 8(g - 1)
-            for i in i0+1:i0+8; s[i] = W(e.slo) + (i - 1) * W(h); end
-            t = exp(loadgroup(s, g))
-            storegroup!(lnu, log(pu + ku * t), g); storegroup!(lnv, log(pv + t), g); storegroup!(lnw, log(pw + kw * t), g)
-            for i in i0+1:i0+8; s64[i] = s[i]; lnu64[i] = lnu[i]; lnv64[i] = lnv[i]; lnw64[i] = lnw[i]; end
+            r = 8(g-1)+1:8g
+            for i in r; s[i] = W(e.slo) + (i - 1) * W(h); s64[i] = s[i]; end
+            x = exp(loadgroup(s, g)); u, v, w = pu + ku * x, pv + x, pw + kw * x
+            if pow
+                storegroup!(t, x, g); storegroup!(iu, inv(u), g); storegroup!(iv, inv(v), g); storegroup!(iw, inv(w), g)
+                for i in r; lnu64[i] = _ln64(ρu, cu, s64[i]); lnv64[i] = _ln64(ρv, 1, s64[i]); lnw64[i] = _ln64(ρw, cw, s64[i]); end
+            else
+                storegroup!(lnu, log(u), g); storegroup!(lnv, log(v), g); storegroup!(lnw, log(w), g)
+                for i in r; lnu64[i] = lnu[i]; lnv64[i] = lnv[i]; lnw64[i] = lnw[i]; end
+            end
         end
     end
-    z = V(undef, 0)
-    _KQTable{Q,V}(h, s, lnu, lnv, lnw, s64, lnu64, lnv64, lnw64, z, z, z, z)
+    _KQTable{Q,V}(h, s, lnu, lnv, lnw, s64, lnu64, lnv64, lnw64, t, iu, iv, iw)
 end
+_ln64(ρ, c, s::Float64) = _ln64(Float64(ρ), Float64(c), s)                  # ln(ρ + c eˢ), also where eˢ is outside the range of Float64
+_ln64(ρ::Float64, c::Float64, s::Float64) = s > 0 ? s + log(c + ρ * exp(-s)) : ρ > 0 ? log(ρ + c * exp(s)) : s + log(c)
 
 # peak Emax (Float64), the interval lo:hi of nodes within e^{−cut} of it, and the peak node imax.
 @inline _kq_E(tb::_KQTable, i, k1, Nu, Nv, Nw) = @inbounds k1 * tb.s64[i] - Nu * tb.lnu64[i] - Nv * tb.lnv64[i] - Nw * tb.lnw64[i]
@@ -206,6 +199,11 @@ function _kq_range(tb::_KQTable, k1::Int, Nu::Int, Nv::Int, Nw::Int, cut::Float6
     (Emax, lo, hi, imax)
 end
 
+# f (group g of the integrand) with the nodes outside lo:hi set to zero
+@inline function _kq_mask(f::WideVec, g::Int, lo::Int, hi::Int)
+    i0 = 8(g - 1)
+    lo <= i0 + 1 && i0 + 8 <= hi ? f : ifelse(ntuple(l -> lo <= i0 + l <= hi, Val(8)), f, zero(f))
+end
 # eight nodes at a time; node i is number l of group g with i = 8(g − 1) + l, so the even nodes are l = 2, 4, 6, 8
 function _kq_sum(tb::_KQTable{Q,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {Q,D}
     W = WideFloat{D}; z = WideVec(zero(W)); a0 = a1 = a2 = z
@@ -213,184 +211,42 @@ function _kq_sum(tb::_KQTable{Q,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::I
     for g in cld(lo, 8):cld(hi, 8)
         s = loadgroup(tb.s, g)
         f = exp(k * s - nu * loadgroup(tb.lnu, g) - nv * loadgroup(tb.lnv, g) - nw * loadgroup(tb.lnw, g) - em)
-        i0 = 8(g - 1)
-        (lo <= i0 + 1 && i0 + 8 <= hi) || (f = ifelse(ntuple(l -> lo <= i0 + l <= hi, Val(8)), f, z))
-        fs = f * s
+        f = _kq_mask(f, g, lo, hi); fs = f * s
         a0 += f; a1 += fs; a2 += fs * s
     end
     ev = (a0[2] + a0[4]) + (a0[6] + a0[8])
     (_fromwide(Q, sum(a0)), _fromwide(Q, sum(a1)), _fromwide(Q, sum(a2)), _fromwide(Q, ev))
 end
 
-# BigFloat builds the integrand as products of powers f = [t^{κ+1} (ρu+t)^{−Nu}] · [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}] (exp in MPFR
-# allocates and is 54× slower). In the batched computation per table (`_kernels_batch!`) each bracket becomes a table of
-# pairs, so one product per node remains (the one-at-a-time `_kq_sum` builds the same pair values and the same sums).
-# Nodes are equally spaced in s (s_j = s_c + (j − c)h, c the peak node), so Σ s f and Σ s² f follow from Σ f, Σ m f, Σ m² f
-# (m = j − c), built by cumulative sums without multiplying by m, m² (`_kq_moments!`).
-# The sums are fixed-point integers (f > 0, no cancellation): unit 2^{eref − F} (eref = exponent of the peak f + 8,
-# F = 64nl + 40); f_j is the product of the pair mantissas (nl × nl words) shifted and truncated. Each truncation is
-# ≤ 2^{−F+9} f_peak, orders below eps (2^{−64nl}); additions are only word carries.
-
-"Fixed-point cumulative sum workspace (na = nl + 2 words, headroom up to 2^{45} f_peak) and the BigFloat targets."
-struct _KQAcc
-    nl::Int; na::Int; F::Int
-    pr::Vector{UInt64}                       # product (2nl words)
-    v::Vector{UInt64}                        # f_j (na words)
-    C::Vector{UInt64}; E::Vector{UInt64}; G::Vector{UInt64}; ev::Vector{UInt64}
-    S0::Vector{UInt64}; S1::Vector{UInt64}; S2::Vector{UInt64}; W::Vector{UInt64}
-    a::BigFloat; b::BigFloat; x::BigFloat; g::BigFloat   # scratch for building pair values one at a time
-    z::BigInt
-    s0::BigFloat; s1::BigFloat; s2::BigFloat; evb::BigFloat   # Σ f, Σ m f, Σ m² f, Σ f over even nodes
-end
-function _KQAcc(p::Int)
-    nl = cld(p, 64); na = nl + 2
-    w() = zeros(UInt64, na)
-    _KQAcc(nl, na, 64nl + 40, zeros(UInt64, 2nl), w(), w(), w(), w(), w(), w(), w(), w(), w(),
-           (BigFloat(0; precision=p) for _ in 1:4)..., Base.GMP.MPZ.realloc2(64na + 64), (BigFloat(0; precision=p) for _ in 1:4)...)
-end
-
-@inline _mpfr_exp(p::Ptr{BigFloat}) = unsafe_load(Ptr{Clong}(p + 16))
-@inline _mpfr_d(p::Ptr{BigFloat}) = unsafe_load(Ptr{Ptr{UInt64}}(p + 24))
-
-# v = floor(src · 2^{−r}) (src has ns words; r < 0 shifts left)
-@inline function _fix_shift!(v::Vector{UInt64}, src, ns::Int, na::Int, r::Int)
-    if r >= 0
-        q = r >> 6; b = r & 63
-        @inbounds for l in 1:na
-            k = q + l
-            lo = k <= ns ? src[k] : UInt64(0)
-            v[l] = b == 0 ? lo : (lo >> b) | ((k + 1 <= ns ? src[k+1] : UInt64(0)) << (64 - b))
-        end
-    else
-        s = -r; q = s >> 6; b = s & 63
-        @inbounds for l in 1:na
-            k = l - q
-            hi = 1 <= k <= ns ? src[k] : UInt64(0)
-            v[l] = b == 0 ? hi : (hi << b) | (1 <= k - 1 <= ns ? src[k-1] >> (64 - b) : UInt64(0))
-        end
-    end
-    v
-end
-struct _LimbPtr; d::Ptr{UInt64}; end
-@inline Base.getindex(p::_LimbPtr, i::Int) = unsafe_load(p.d, i)
-
-# f_j = A·B (A alone if B is C_NULL) as an integer in units 2^{eref − F} into acc.v
-@inline function _fix_f!(acc::_KQAcc, pa::Ptr{BigFloat}, pb::Ptr{BigFloat}, eref::Int)
-    nl = acc.nl
-    if pb == C_NULL
-        return _fix_shift!(acc.v, _LimbPtr(_mpfr_d(pa)), nl, acc.na, eref - _mpfr_exp(pa) + 64nl - acc.F)
-    end
-    pr = acc.pr; dA = _mpfr_d(pa); dB = _mpfr_d(pb)
-    # mantissa product (2nl words) with GMP's mpn_mul_n (same value as schoolbook multiplication)
-    GC.@preserve pr ccall((:__gmpn_mul_n, :libgmp), Cvoid, (Ptr{UInt64}, Ptr{UInt64}, Ptr{UInt64}, Clong), pr, dA, dB, nl)
-    _fix_shift!(acc.v, pr, 2nl, acc.na, eref - _mpfr_exp(pa) - _mpfr_exp(pb) + 128nl - acc.F)
-end
-@inline function _fix_add!(a::Vector{UInt64}, b::Vector{UInt64}, na::Int)
-    c = UInt64(0)
-    @inbounds for l in 1:na
-        t = UInt128(a[l]) + b[l] + c
-        a[l] = t % UInt64; c = (t >> 64) % UInt64
-    end
-    a
-end
-@inline function _fix_sub!(a::Vector{UInt64}, b::Vector{UInt64}, na::Int)   # a −= b (a ≥ b)
-    c = UInt64(0)
-    @inbounds for l in 1:na
-        x = a[l]; y = b[l] + c
-        cy = (y < c) | (x < y)
-        a[l] = x - y; c = UInt64(cy)
-    end
-    a
-end
-@inline function _fix_lt(a::Vector{UInt64}, b::Vector{UInt64}, na::Int)
-    @inbounds for l in na:-1:1
-        a[l] != b[l] && return a[l] < b[l]
-    end
-    false
-end
-# x = (±)a · 2^{e} (one rounding)
-function _fix_tobig!(x::BigFloat, z::BigInt, a::Vector{UInt64}, na::Int, e::Int, neg::Bool=false)
-    n = na
-    @inbounds while n > 0 && a[n] == 0; n -= 1; end
-    @inbounds for l in 1:n; unsafe_store!(z.d, a[l], l); end
-    z.size = neg ? -Cint(n) : Cint(n)
-    ccall((:mpfr_set_z_2exp, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigInt}, Clong, Int32), x, z, e, 0)
-    x
-end
-
-# One side of the peak, from the outside toward the peak (decreasing |m|): after C += f, E += C, G += E,
-# C = Σ f, E = Σ |m| f, G = Σ |m|(|m|+1)/2 f.
-@inline function _kq_side!(acc::_KQAcc, ab::F, js, eref::Int) where {F}
-    na = acc.na; C, E, G, ev, v = acc.C, acc.E, acc.G, acc.ev, acc.v
-    fill!(C, 0); fill!(E, 0); fill!(G, 0)
-    @inbounds for j in js
-        pa, pb = ab(j)
-        _fix_f!(acc, pa, pb, eref)
-        _fix_add!(C, v, na); _fix_add!(E, C, na); _fix_add!(G, E, na)
-        iseven(j) && _fix_add!(ev, v, na)
-    end
-    nothing
-end
+# BigFloat builds the integrand as products of powers f = [t^{κ+1} (ρu+c_u t)^{−Nu}] · [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}]. In the
+# batched computation per table (`_kernels_batch!`) each bracket becomes a table, so one product per node remains (the
+# one-at-a-time `_kq_sum` does the same operations in the same order).
+@inline _kq_pair(x::WideVector, k::Int, y::WideVector, n::Int, g::Int) = loadgroup(x, g)^k * loadgroup(y, g)^n
 
 """
-From f_j = A_j B_j on nodes lo:hi (`ab(j)` returns two MPFR pointers, B may be C_NULL), build Σ f, Σ m f, Σ m² f
-(m = j − jc) and Σ f over even nodes in acc.s0, s1, s2, evb (exact integer sums, each rounded once). Order: right of the
-peak (hi → jc+1), left (lo → jc−1), the peak. Σ m² f = 2 Σ m(m+1)/2 f − Σ m f.
+(Σ f, Σ s f, Σ s² f, Σ f over even nodes) over the nodes lo:hi, where `f(g)` gives group g of the integrand and jc is the peak node.
+Nodes are equally spaced in s (s_j = s_c + mh, m = j − jc), so the sums follow from Σ f, Σ m f, Σ m² f. These are built by
+cumulative sums without multiplications: with r = g₂ − g + 1 counting groups from the last one, C = Σ f, E = Σ r f,
+G = Σ r(r+1)/2 f for each of the eight, and m = b − 8r with b = 8g₂ + l − jc. The cancellation in Σ m f, Σ m² f costs about
+2 log₂(number of nodes) bits, covered by the extra bits of the `WideFloat`.
 """
-function _kq_moments!(acc::_KQAcc, ab::F, lo::Int, jc::Int, hi::Int) where {F}
-    na = acc.na
-    pa, pb = ab(jc)
-    eref = _mpfr_exp(pa) + (pb == C_NULL ? 0 : _mpfr_exp(pb)) + 8
-    S0, S1, S2, W, C, E, G = acc.S0, acc.S1, acc.S2, acc.W, acc.C, acc.E, acc.G
-    fill!(acc.ev, 0)
-    _kq_side!(acc, ab, hi:-1:jc+1, eref)
-    copyto!(S0, C); copyto!(S1, E); copyto!(S2, G)          # right: S2 first gets G_R
-    _kq_side!(acc, ab, lo:jc-1, eref)
-    _fix_add!(S0, C, na); _fix_add!(S2, G, na)
-    _fix_add!(S2, S2, na)                                    # 2(G_R + G_L)
-    copyto!(W, S1); _fix_add!(W, E, na); _fix_sub!(S2, W, na)   # − (E_R + E_L)
-    neg = _fix_lt(S1, E, na)                                 # Σ m f = E_R − E_L
-    neg ? (copyto!(W, E); _fix_sub!(W, S1, na); copyto!(S1, W)) : _fix_sub!(S1, E, na)
-    pa, pb = ab(jc)
-    _fix_f!(acc, pa, pb, eref)
-    _fix_add!(S0, acc.v, na)
-    iseven(jc) && _fix_add!(acc.ev, acc.v, na)
-    e = eref - acc.F
-    _fix_tobig!(acc.s0, acc.z, S0, na, e); _fix_tobig!(acc.s1, acc.z, S1, na, e, neg)
-    _fix_tobig!(acc.s2, acc.z, S2, na, e); _fix_tobig!(acc.evb, acc.z, acc.ev, na, e)
-    acc
-end
-
-"(Σ f, Σ s f, Σ s² f, Σ f over even nodes) · e^{−Emax} (s_c is s at the peak node, h the step)."
-function _kq_finish(acc::_KQAcc, sc::BigFloat, h::Float64, Emax::Float64)
-    p = precision(acc.s0)
-    hb = BigFloat(h; precision=p)
-    t1 = hb * acc.s1                                   # h Σ m f
-    a1 = sc * acc.s0 + t1                              # Σ s f = s_c Σ f + h Σ m f
-    a2 = sc * (sc * acc.s0 + 2t1) + hb * hb * acc.s2   # Σ s² f = s_c² Σ f + 2 s_c h Σ m f + h² Σ m² f
-    e = exp(BigFloat(-Emax; precision=p))              # the caller multiplies by e^{Emax}, so divide here
-    (acc.s0 * e, a1 * e, a2 * e, acc.evb * e)
-end
-
-# how the pair product [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}] is built (1 if both are 0, then f is the first bracket itself)
-@inline _kq_vw(Nv, Nw) = Nv > 0 && Nw > 0 ? 3 : Nv > 0 ? 1 : Nw > 0 ? 2 : 0
-
-function _kq_sum(tb::_KQTable{BigFloat}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int)
-    p = precision(tb.s[1])
-    acc = _KQAcc(p)
-    vw = _kq_vw(Nv, Nw)
-    ab = j -> begin                             # same values as the pair tables of the batched computation (same operations, same order)
-        a, b, x, g = acc.a, acc.b, acc.x, acc.g
-        mpfr_powi!(a, tb.t[j], k1, x)
-        Nu > 0 && (mpfr_powi!(g, tb.iu[j], Nu, x); mpfr_mul!(a, a, g))
-        vw & 1 != 0 && mpfr_powi!(b, tb.iv[j], Nv, x)
-        vw == 2 && mpfr_powi!(b, tb.iw[j], Nw, x)
-        vw == 3 && (mpfr_powi!(g, tb.iw[j], Nw, x); mpfr_mul!(b, b, g))
-        (mpfr_ptr(a), vw == 0 ? Ptr{BigFloat}(C_NULL) : mpfr_ptr(b))
+function _kq_moments(f::F, tb::_KQTable{BigFloat,WideVector{D}}, lo::Int, hi::Int, jc::Int) where {F,D}
+    W = WideFloat{D}; C = E = G = WideVec(zero(W)); g2 = cld(hi, 8)
+    for g in cld(lo, 8):g2
+        C += _kq_mask(f(g), g, lo, hi); E += C; G += E
     end
-    GC.@preserve acc _kq_moments!(acc, ab, lo, jc, hi)
-    _kq_finish(acc, tb.s[jc], tb.h, Emax)
+    s0 = s1 = s2 = ev = zero(W)
+    for l in 1:8
+        b = 8g2 + l - jc; c, x, y = C[l], E[l], G[l]
+        s0 += c; s1 += b * c - 8x; s2 += b^2 * c - 16b * x + 64 * (2y - x)
+        iseven(l) && (ev += c)
+    end
+    sc = tb.s[jc]; h = W(tb.h); s1 *= h
+    map(BigFloat, (s0, sc * s0 + s1, sc * (sc * s0 + 2s1) + h * h * s2, ev))
 end
+_kq_sum(tb::_KQTable{BigFloat,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {D} =
+    _kq_moments(g -> _kq_pair(tb.t, k1, tb.iu, Nu, g) * _kq_pair(tb.iv, Nv, tb.iw, Nw, g), tb, lo, hi, jc)
+_kq_scale(::KernelQuadrature{Q}, Emax::Float64) where {Q} = Q === BigFloat ? 0.0 : Emax        # the sums carry the factor e^{−scale}
 
 """
     kernels(engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, cw, cu=1) -> (K₀, K₁, K₂)
@@ -407,7 +263,7 @@ function kernels(e::KernelQuadrature{Q}, ::Type{T}, κ::Int, Nu::Int, Nv::Int, N
     for level in 0:4:4e.maxlevel                  # halve the step each time
         tb = _kq_table(e, ρu, ρv, ρw, cw, level, cu)
         Emax, lo, hi, jc = _kq_range(tb, k1, Nu, Nv, Nw, e.cut)
-        r = _kq_accept(e, T, level, Nu, Nv, Nw, Emax, _kq_sum(tb, k1, Nu, Nv, Nw, Emax, lo, hi, jc)...)
+        r = _kq_accept(e, T, level, Nu, Nv, Nw, _kq_scale(e, Emax), _kq_sum(tb, k1, Nu, Nv, Nw, Emax, lo, hi, jc)...)
         r === nothing || return r
     end
 end
@@ -445,117 +301,68 @@ function _kq_accept(e::KernelQuadrature{Q}, ::Type{T}, level, Nu, Nv, Nw, Emax, 
 end
 
 # BigFloat kernels of one table (ρu, ρv, ρw, c_w) together: tables of the node powers t^k, (ρ+t)^{−N}, and of the pairs
-# [t^{κ+1}(ρu+t)^{−Nu}] and [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}] over the node ranges of the kernels that use them (one product per
-# node). Every power and pair product uses the same operations in the same order as `_kq_sum`, so the result is bit-identical
-# to `kernels`. Kernels not accepted at step h (needing finer tables) are returned with their expected level for a redo.
-function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, items, cw::T, ntasks::Int, q::Int=0, cu::T=one(T)) where {T}
+# [t^{κ+1}(ρu+c_u t)^{−Nu}] and [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}] over the nodes of the kernels that use them (one product per
+# node). The result is bit-identical to `kernels`. Kernels not accepted at step h (needing finer tables) are returned with
+# their expected level for a redo. `work` keeps the memory of the tables for the next batch.
+function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, items, cw::T, ntasks::Int, q::Int=0, cu::T=one(T), work::Ref{Any}=Ref{Any}(nothing)) where {T}
     _, (_, _, _, _, ρu, ρv, ρw) = items[1]
-    tb = _kq_table(e, ρu, ρv, ρw, cw, q, cu)
-    n = length(tb.s); p = precision(tb.s[1])
-    rng = Vector{NTuple{4,Int}}(undef, length(items))      # per kernel (lo, hi, peak, bits of Emax)
+    _kernels_batch!(st, e, _kq_table(e, ρu, ρv, ρw, cw, q, cu), items, T, ntasks, q, work)
+end
+function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, tb::_KQTable{BigFloat,V}, items, ::Type{T}, ntasks::Int, q::Int, work::Ref{Any}) where {V,T}
+    rng = Vector{NTuple{3,Int}}(undef, length(items))      # per kernel (lo, hi, peak)
     Threads.@threads for i in eachindex(items)
         κ, Nu, Nv, Nw = items[i][2]
-        Emax, lo, hi, jc = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)
-        rng[i] = (lo, hi, jc, reinterpret(Int, Emax))
+        rng[i] = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)[2:4]
     end
-    # per pair, the union of the node ranges of the kernels that use it
-    ra = Dict{Tuple{Int,Int},Tuple{Int,Int}}(); rb = Dict{Tuple{Int,Int},Tuple{Int,Int}}()
+    # The groups needed of every pair (side 1: t, 1/u; side 2: 1/v, 1/w) and of every power (base 1 to 4), then their tables
+    need = Dict{NTuple{3,Int},UnitRange{Int}}(); needp = Dict{NTuple{2,Int},UnitRange{Int}}()
+    widen!(d, k, r) = (o = get(d, k, r); d[k] = min(first(o), first(r)):max(last(o), last(r)))
     for (i, it) in enumerate(items)
-        κ, Nu, Nv, Nw = it[2]; lo, hi = rng[i]
-        for (d, k) in ((ra, (κ + 1, Nu)), (rb, (Nv, Nw)))
-            r = get(d, k, (lo, hi)); d[k] = (min(r[1], lo), max(r[2], hi))
+        κ, Nu, Nv, Nw = it[2]; r = cld(rng[i][1], 8):cld(rng[i][2], 8)
+        widen!(need, (1, κ + 1, Nu), r); widen!(need, (2, Nv, Nw), r)
+    end
+    for ((side, a, b), r) in need; widen!(needp, (2side - 1, a), r); widen!(needp, (2side, b), r); end
+    # all tables lie in `buf`, group g of the table of key k at offset[k] + g
+    np = sum(length, values(needp)); n = np + sum(length, values(need))
+    old = work[]
+    buf = old isa V && groups(old) >= n ? old : (work[] = V(undef, 8(n + n ÷ 4)))::V
+    op, o = _kq_offsets(needp, 0), _kq_offsets(need, np)
+    bases = (tb.t, tb.iu, tb.iv, tb.iw)
+    _kq_fill!(((s, k), g) -> loadgroup(bases[s], g)^k, buf, op, needp, ntasks)
+    _kq_fill!(((side, a, b), g) -> loadgroup(buf, op[(2side - 1, a)] + g) * loadgroup(buf, op[(2side, b)] + g), buf, o, need, ntasks)
+    # kernels: hand out in an order that keeps kernels sharing a pair together (the result does not depend on the order)
+    order = sortperm(eachindex(items); by=i -> items[i][2][1:4])
+    next = Threads.Atomic{Int}(1)
+    retry = [Tuple{eltype(items),Int}[] for _ in 1:ntasks]
+    @sync for t in 1:ntasks
+        Threads.@spawn while (ii = Threads.atomic_add!(next, 1)) <= length(items)
+            i = order[ii]; key, (κ, Nu, Nv, Nw, _, _, _) = items[i]
+            x, y = o[(1, κ + 1, Nu)], o[(2, Nv, Nw)]
+            sums = _kq_moments(g -> loadgroup(buf, x + g) * loadgroup(buf, y + g), tb, rng[i]...)
+            r = _kq_accept(e, T, q, Nu, Nv, Nw, 0.0, sums...)
+            if r === nothing
+                m = Nu + Nv + Nw
+                push!(retry[t], (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, sums[1], sums[4]))))
+            else
+                _store_put!(st, key, r)
+            end
         end
     end
-    kmax = maximum(k -> k[1], keys(ra))
-    numax, nvmax, nwmax = maximum(k -> k[2], keys(ra)), maximum(k -> k[1], keys(rb)), maximum(k -> k[2], keys(rb))
-    # power tables: power k only over the union [lo_k, hi_k] of the ranges of the pairs using it, packed in one buffer
-    # (node j of power k of table s is row off[s][k] + j of PP)
-    span = [(fill(n + 1, max(m, 1)), fill(0, max(m, 1))) for m in (kmax, numax, nvmax, nwmax)]
-    widen!(s, k, r) = k > 0 && (s[1][k] = min(s[1][k], r[1]); s[2][k] = max(s[2][k], r[2]))
-    for ((k1, Nu), r) in ra; widen!(span[1], k1, r); widen!(span[2], Nu, r); end
-    for ((Nv, Nw), r) in rb; widen!(span[3], Nv, r); widen!(span[4], Nw, r); end
-    off = [zeros(Int, length(sp[1])) for sp in span]; seg = NTuple{4,Int}[]; np = 0    # seg: (table, power, first node, last node)
-    for s in 1:4, k in eachindex(off[s])
-        lo, hi = span[s][1][k], span[s][2][k]
-        hi >= lo || continue
-        off[s][k] = np - lo + 1; np += hi - lo + 1
-        for c in Iterators.partition(lo:hi, 1024); push!(seg, (s, k, first(c), last(c))); end
-    end
-    # pair tables: node j of pair c is row (oa[c] + j − lo_c) of PA (packed in one buffer)
-    pairs_a = sort!(collect(keys(ra))); pairs_b = sort!(collect(keys(rb)))
-    lay(pairs, d) = (o = Dict{Tuple{Int,Int},Int}(); tot = 0; for k in pairs; o[k] = tot; tot += d[k][2] - d[k][1] + 1; end; (o, tot))
-    oa, na = lay(pairs_a, ra); ob, nb = lay(pairs_b, rb)
-    # the three buffers are malloc'ed and freed right after use (left to the GC, per-batch buffers pile up until the next GC);
-    # the power tables are freed once the pair tables are built
-    PP = PackedMatrix(max(np, 1), 1; precision=p, malloc=true)
-    PA = PackedMatrix(na, 1; precision=p, malloc=true); PB = PackedMatrix(max(nb, 1), 1; precision=p, malloc=true)
-    try
-        bases = (tb.t, tb.iu, tb.iv, tb.iw)
-        nxs = Threads.Atomic{Int}(1)
-        GC.@preserve PP @sync for _ in 1:ntasks
-            Threads.@spawn begin
-                x = BigFloat(; precision=p); z = BigFloat(; precision=p)
-                while (is = Threads.atomic_add!(nxs, 1)) <= length(seg)
-                    s, k, lo, hi = seg[is]; b = bases[s]; o = off[s][k]
-                    @inbounds for j in lo:hi; mpfr_set!(_el(PP, o + j, 1), mpfr_powi!(z, b[j], k, x)); end
-                end
-            end
+    reduce(vcat, retry)
+end
+function _kq_offsets(need::Dict{K,UnitRange{Int}}, o::Int) where {K}
+    d = Dict{K,Int}()
+    for (k, r) in need; d[k] = o + 1 - first(r); o += length(r); end
+    d
+end
+# table of f(k, g) over the groups g of every key k
+function _kq_fill!(f::F, buf::WideVector, offset::Dict{K,Int}, need::Dict{K,UnitRange{Int}}, ntasks::Int) where {F,K}
+    ks = collect(keys(need)); next = Threads.Atomic{Int}(1)
+    @sync for _ in 1:ntasks
+        Threads.@spawn while (i = Threads.atomic_add!(next, 1)) <= length(ks)
+            k = ks[i]
+            for g in need[k]; storegroup!(buf, f(k, g), offset[k] + g); end
         end
-        pw(s, j, k) = _el(PP, off[s][k] + j, 1)
-        GC.@preserve PP PA PB begin
-            @sync for c in Iterators.partition(eachindex(pairs_a), cld(length(pairs_a), 4ntasks))
-                Threads.@spawn for ic in c
-                    k1, Nu = pairs_a[ic]; lo, hi = ra[(k1, Nu)]; o = oa[(k1, Nu)]
-                    @inbounds for j in lo:hi
-                        y = _el(PA, o + j - lo + 1, 1)
-                        Nu > 0 ? mpfr_mul!(y, pw(1, j, k1), pw(2, j, Nu)) : mpfr_set!(y, pw(1, j, k1))
-                    end
-                end
-            end
-            @sync for c in Iterators.partition(eachindex(pairs_b), cld(length(pairs_b), 4ntasks))
-                Threads.@spawn for ic in c
-                    Nv, Nw = pairs_b[ic]; lo, hi = rb[(Nv, Nw)]; o = ob[(Nv, Nw)]; vw = _kq_vw(Nv, Nw)
-                    vw == 0 && continue
-                    @inbounds for j in lo:hi
-                        y = _el(PB, o + j - lo + 1, 1)
-                        vw == 1 ? mpfr_set!(y, pw(3, j, Nv)) : vw == 2 ? mpfr_set!(y, pw(4, j, Nw)) :
-                                  mpfr_mul!(y, pw(3, j, Nv), pw(4, j, Nw))
-                    end
-                end
-            end
-        end
-        free!(PP)
-        # kernels: hand out in an order that keeps kernels sharing a pair together (the result does not depend on the order)
-        order = sortperm(eachindex(items); by=i -> (items[i][2][1], items[i][2][2], items[i][2][3], items[i][2][4]))
-        next = Threads.Atomic{Int}(1)
-        retry = [Tuple{eltype(items),Int}[] for _ in 1:ntasks]
-        @sync for t in 1:ntasks
-            Threads.@spawn begin
-                acc = _KQAcc(p)
-                while (ii = Threads.atomic_add!(next, 1)) <= length(items)
-                    i = order[ii]
-                    key, (κ, Nu, Nv, Nw, _, _, _) = items[i]
-                    lo, hi, jc, eb = rng[i]; Emax = reinterpret(Float64, eb)
-                    ka = (κ + 1, Nu); kb = (Nv, Nw)
-                    da = oa[ka] + 1 - ra[ka][1]; db = ob[kb] + 1 - rb[kb][1]; vw = _kq_vw(Nv, Nw)
-                    GC.@preserve PA PB begin
-                        ab = vw == 0 ? (j -> (_el(PA, da + j, 1), Ptr{BigFloat}(C_NULL))) : (j -> (_el(PA, da + j, 1), _el(PB, db + j, 1)))
-                        _kq_moments!(acc, ab, lo, jc, hi)
-                    end
-                    r = _kq_accept(e, T, q, Nu, Nv, Nw, Emax, _kq_finish(acc, tb.s[jc], tb.h, Emax)...)
-                    if r === nothing
-                        m = Nu + Nv + Nw
-                        a0, _, _, ev = _kq_finish(acc, tb.s[jc], tb.h, Emax)
-                        push!(retry[t], (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, a0, ev))))
-                    else
-                        _store_put!(st, key, r)
-                    end
-                end
-            end
-        end
-        reduce(vcat, retry)
-    finally
-        free!(PP); free!(PA); free!(PB)
     end
 end
 
@@ -987,6 +794,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
         for kv in todo
             push!(get!(() -> eltype(todo)[], groups, (Float64(kv[2][5]), Float64(kv[2][6]), Float64(kv[2][7]))), kv)
         end
+        work = Ref{Any}(nothing)
         for g in values(groups)
             # The step level depends mostly on the pole order m: try a few kernels per m at level 0 and start the rest at the
             # expected level; kernels not accepted are redone together at a finer level chosen from the error estimate
@@ -1000,7 +808,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
             end
             qm = Dict{Int,Int}()
             pending = Dict{Int,Vector{eltype(g)}}()
-            for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, sample, ctx.cw, ntasks, 0, ctx.cu)
+            for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, sample, ctx.cw, ntasks, 0, ctx.cu, work)
                 qm[msum(kv)] = max(get(qm, msum(kv), 0), q2)
                 push!(get!(() -> eltype(g)[], pending, q2), kv)
             end
@@ -1008,7 +816,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
             while !isempty(pending)
                 q = minimum(keys(pending)); its = pop!(pending, q)
                 sort!(its; by=kv -> kv[2][2] + kv[2][3] + kv[2][4], rev=true)
-                for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, its, ctx.cw, ntasks, q, ctx.cu)
+                for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, its, ctx.cw, ntasks, q, ctx.cu, work)
                     push!(get!(() -> eltype(g)[], pending, q2), kv)
                 end
             end

@@ -14,7 +14,10 @@ method. Given masses and charges, the basis is generated stage by stage and solv
 Requires [Julia](https://julialang.org/install/) 1.12 or later.
 
 ```julia
-import Pkg; Pkg.add(url="https://github.com/JuliaFewBody/ThreeBodyFC.jl.git")
+import Pkg
+Pkg.add(url="https://github.com/JuliaFewBody/WideFloats.jl")
+Pkg.add(url="https://github.com/JuliaFewBody/HighPrecisionLinearAlgebra.jl")
+Pkg.add(url="https://github.com/JuliaFewBody/ThreeBodyFC.jl")
 using ThreeBodyFC
 he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))   # masses (m₁, m₂, m₃) and charges (q₁, q₂, q₃)
 r = run_fc(he; stages=1:5, reference="-2.90372437703411959831115924519440444669690537")
