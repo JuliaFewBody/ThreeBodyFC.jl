@@ -5,8 +5,8 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24542861.svg)](https://doi.org/10.5281/zenodo.24542861)
 
 High-precision variational energies of three-body Coulomb systems (He, H⁻, Ps⁻, muonic molecules, …) by the free complement (FC)
-method. Given masses and charges, the basis is generated stage by stage and solved in extended precision (`Float64x4` or
-`BigFloat`); the precision is raised automatically when the basis becomes nearly dependent. The dense linear algebra uses
+method. Given masses and charges, the basis is generated stage by stage and solved in extended precision (`Wide256`, 78 digits, by
+default); the precision is raised automatically when the basis becomes nearly dependent. The dense linear algebra uses
 [HighPrecisionLinearAlgebra.jl](https://github.com/JuliaFewBody/HighPrecisionLinearAlgebra.jl).
 
 ## Quick Start

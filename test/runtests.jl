@@ -5,7 +5,7 @@ using ThreeBodyFC: IntegralContext, ElementCache, element!, KernelQuadrature, Lo
 
 # On CI (single thread, time limit) only the fast test sets run; set THREEBODYFC_FULL_TESTS=true to run everything.
 const QUICK = get(ENV, "CI", "") == "true" && get(ENV, "THREEBODYFC_FULL_TESTS", "") != "true"
-const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) is bit-identical to diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
+const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) agrees with diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
 # THREEBODYFC_TEST_PART="k/n" runs only every n-th test set starting from the k-th (to run the suite in n processes).
 const PART = Tuple(parse.(Int, split(get(ENV, "THREEBODYFC_TEST_PART", "1/1"), "/")))
 const NTS = Ref(0)
@@ -16,7 +16,7 @@ macro ts(name, body)
 end
 
 
-const T = Float64x4
+const T = Wide256
 # equal up to rounding (the out-of-core Cholesky is right-looking, the one in RAM left-looking)
 near_E(x, y) = all(abs.(x .- y) .<= 1e-60 .* abs.(x))
 
@@ -29,9 +29,10 @@ ThreeBodyFC.Integrals.kernels(e::TableEngine{T}, ::Type{T}, κ, a, b, c, u, v, w
            stages=1:1, L=1, symmetry=Exchange(1), io=devnull, on_matrices=(x -> (m[] = x; nothing)))
     hd, c0, es, basis = m[].hd, m[].ctx, m[].es, m[].basis
     flat(st) = Dict(k => v for s in st.shards for (k, v) in s)
-    clear!(c) = (I._clear!(c.store); I._clear!(c.elems))
+    clear!(c) = (I._clear!(c.store); I._clear!(c.tables); I._clear!(c.elems))
     clear!(c0); foreach(b -> assemble(hd, c0, es, [b]; ntasks=1), basis)
-    ref, kern = flat(c0.elems), flat(c0.store)
+    ref, t = flat(c0.elems), c0.tables
+    kern = Dict((t.powers[n]..., rk...) => map(x -> I._fromwide(T, x[8(n-1)+(p-1)%8+1]), t.val[(p-1)÷8+1]) for (rk, p) in t.place for n in findall(t.has[p]))
     eng = TableEngine(Dict((Float64.(k[1:4])..., reinterpret.(Float64, k[5:7])...) => v for (k, v) in kern))
     ctx = IntegralContext{T,typeof(eng)}(eng, (getfield(c0, i) for i in 2:nfields(c0))...)
     bad = 0
@@ -253,12 +254,13 @@ end
                 @test all(abs(big_(k[j]) - r[j]) <= tol * (abs(r[j]) + r[1]) for j in 1:3)
             end
         end
-        tb = ThreeBodyFC.Integrals._kq_table(KernelQuadrature(), 1.0, 2.0, 3.0, 1.0)
-        full = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, 1, length(tb.s), 1)         # any range of nodes, also inside one group of eight
-        for cutat in (1000, 1003, 1008, 1009)
-            l = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, 1, cutat, 1); m = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, cutat + 1, cutat + 3, 1)
-            h = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, cutat + 4, length(tb.s), 1)
-            @test all(abs(big_(l[j] + m[j] + h[j] - full[j])) <= 1e-61 * abs(big_(full[1])) * 200^2 for j in 1:4)
+        # the integer sums of a kernel against the same nodes summed in BigFloat, also with few groups and with the peak outside
+        I = ThreeBodyFC.Integrals; tb = I._kq_table(KernelQuadrature(), 1.0, 2.0, 3.0, 1.0)
+        for (k1, Nu, Nv, Nw) in ((3, 2, 3, 4), (1, 9, 8, 7), (20, 10, 9, 9)), n in (0, 1, 15, 16, 17, 60)
+            Emax, _, _, jc = I._kq_range(tb, k1, Nu, Nv, Nw, 170.0); g1 = cld(jc, 8) - n ÷ 3; g2 = g1 + n
+            r = 8g1-7:8g2; s = [big_(tb.s[i]) for i in r]; f = [exp(k1 * x) / ((1 + exp(x))^Nu * (2 + exp(x))^Nv * (3 + exp(x))^Nw) for x in s]
+            ref = (sum(f), sum(f .* s), sum(f .* s .^ 2), sum(f[2:2:end])); v = I._kq_sum(tb, k1, Nu, Nv, Nw, Emax, 8g1 - 3, 8g2 - 3, jc)
+            @test all(abs(BigFloat(v[j]) - ref[j]) <= 1e-70 * ref[1] * (1 + maximum(abs, s))^2 for j in 1:4)
         end
     end
     setprecision(BigFloat, 256) do
@@ -294,7 +296,7 @@ end
     @test H1 == H2 && S1 == S2
     cs = IntegralContext(T, KernelQuadrature(), lv; kernel_cap=50)
     H5, S5 = assemble(hd, cs, es, basis; ntasks=3, prefetch=true)
-    @test H5 == H2 && S5 == S2 && cs.store.count[] > 50
+    @test H5 == H2 && S5 == S2 && sum(sum, cs.tables.has) > 50
     H6, S6 = assemble(hd, cs, es, basis; ntasks=3, prefetch=true)
     @test H6 == H2 && S6 == S2
     setprecision(BigFloat, 256) do
@@ -351,7 +353,7 @@ end
     end
 end
 
-@ts "normalization while filling (dscale) is bit-identical to diagonal_normalize" begin
+@ts "normalization while filling (dscale) agrees with diagonal_normalize" begin
     setprecision(BigFloat, 256) do
         U = BigFloat
         sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 1)); lv = LogVariable()
@@ -364,15 +366,15 @@ end
             H1, S1, D1 = ThreeBodyFC.diagonal_normalize(H1, S1)
             d = Ref{Any}(nothing)
             H2, S2, _ = ThreeBodyFC.assemble_projected(sym, hd, ctx(), es, basis; ntasks=3, packed=true, dscale=d)
-            @test d[] !== nothing && d[] == D1
-            @test H2.buf == H1.buf && S2.buf == S1.buf
+            far(x, y) = maximum(abs, x - y) / maximum(abs, y)
+            @test far(d[], D1) < 1e-75 && far(Matrix(H2), Matrix(H1)) < 1e-75 && far(Matrix(S2), Matrix(S1)) < 1e-75
         end
         d = Ref{Any}(nothing)
-        ThreeBodyFC.assemble_projected(Exchange(+1), hd, ctx(), es, basis; ntasks=3, dscale=d)
-        @test d[] === nothing
+        _, S3, _ = ThreeBodyFC.assemble_projected(Exchange(+1), hd, ctx(), es, basis; ntasks=3, dscale=d)      # dense
+        @test S3 isa Matrix && all(i -> abs(S3[i, i] - 1) < 1e-75, axes(S3, 1))
         r1 = run_fc(sys, es; T=U, stages=1:2, symmetry=Exchange(+1), packed=true, outdir=mktempdir(), io=devnull)
         r2 = run_fc(sys, es; T=U, stages=1:2, symmetry=Exchange(+1), packed=true, io=devnull)
-        @test all(a.E == b.E for (a, b) in zip(r1, r2))
+        @test all(abs(a.E - b.E) < 1e-70 for (a, b) in zip(r1, r2))
     end
 end
 

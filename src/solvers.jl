@@ -122,16 +122,16 @@ end
 """
 Ozaki-scheme Cholesky (M ≥ ozaki_min): the left-looking `chol_lower_crt_left!` (2–3 times faster than the right-looking
 `chol_lower_ozaki!`, equal up to rounding). It keeps the residues of L, so `chol_lower_ozaki!` is used when these would take
-more than half of the free memory, or for element types other than BigFloat and MultiFloat.
+more than half of the free memory, or for element types other than BigFloat, MultiFloat and WideFloat.
 """
 function _chol_oz!(A::AbstractMatrix{T}; kw...) where {T}
-    T <: Union{BigFloat,MultiFloat} || return chol_lower_ozaki!(A; kw...)
+    T <: Union{BigFloat,MultiFloat,WideFloat} || return chol_lower_ozaki!(A; kw...)
     1e9 * _crt_left_gb(T, size(A, 1), HighPrecisionLinearAlgebra._nbits(A)) < 0.5 * Sys.free_memory() ?
         chol_lower_crt_left!(A; kw...) : chol_lower_ozaki!(A; kw...)
 end
 "GB of the residues of L in the left-looking Cholesky (M²/2 × number of primes × 8 B; primes below 2^52 with IFMA, about 2^23 with dgemm)."
 function _crt_left_gb(::Type{T}, M::Integer, bits::Integer) where {T}
-    T <: Union{BigFloat,MultiFloat} || return 0.0
+    T <: Union{BigFloat,MultiFloat,WideFloat} || return 0.0
     lk = ceil(Int, log2(max(M, 2))); B = bits + lk + 8
     Float64(M)^2 / 2 * cld(2B + lk + 3, has_ifma() ? 51 : 22) * 8 / 1e9
 end

@@ -111,7 +111,7 @@ function bethe_spectrum(sys::ThreeBody, wf0, inter; weights=(1, 1), T::Type=BigF
     end
     ekeys = sort!(collect(reduce(union!, loc)))
     kid = Dict(k => i for (i, k) in enumerate(ekeys))
-    tab = ElementTable{T}(Matrix{Int32}(undef, 0, 0), ekeys, Vector{T}(undef, length(ekeys)), Int32[], Vector{Tuple{Int32,T}}[])
+    tab = _element_list(T, ekeys)
     _compute_elements!(tab, ctx, nt, 5_000_000)
     dvec = zeros(Complex{T}, M1)
     Threads.@threads :dynamic for i in 1:M1
