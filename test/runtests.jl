@@ -5,7 +5,7 @@ using ThreeBodyFC: IntegralContext, ElementCache, element!, KernelQuadrature, Lo
 
 # On CI (single thread, time limit) only the fast test sets run; set THREEBODYFC_FULL_TESTS=true to run everything.
 const QUICK = get(ENV, "CI", "") == "true" && get(ENV, "THREEBODYFC_FULL_TESTS", "") != "true"
-const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) agrees with diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
+const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) agrees with diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "Gaussian in r₁₂ (η) with α ≠ β", "gauss_table nodes are equally spaced (one rounded node left an error ∝ h)", "excited states without previous energies use the Cholesky path", "MPFR constants are computed before threads use them", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
 # THREEBODYFC_TEST_PART="k/n" runs only every n-th test set starting from the k-th (to run the suite in n processes).
 const PART = Tuple(parse.(Int, split(get(ENV, "THREEBODYFC_TEST_PART", "1/1"), "/")))
 const NTS = Ref(0)
@@ -1280,4 +1280,45 @@ end
         ThreeBodyFC.Integrals.IntegralContext(BigFloat, KernelQuadrature(BigFloat))
         @test ThreeBodyFC.Integrals._MPFR_WARM[] >= 1000
     end
+end
+
+@ts "Gaussian in r₁₂ (η) with α ≠ β" begin
+    I = ThreeBodyFC.Integrals
+    setprecision(BigFloat, 256) do
+        ctx = I.IntegralContext(BigFloat, KernelQuadrature(BigFloat), LogVariable()); ec = ThreeBodyFC.ElementCache{BigFloat}()
+        ABCD = [(0, 0, 0, 0), (2, 1, 0, 0), (1, 1, 3, -2), (3, 0, 1, -3), (0, 4, 2, 1)]
+        for (a, b, c) in ((1.5, 0.5, 0.75), (0.25, 1.75, -0.125))          # without the Gaussian: the kernel route
+            tab = I.gauss_table3(BigFloat, a, b, c, 0.0, (0, 4), 5, (-3, 6))
+            @test all(abs(I.element_gauss(tab, ctx.binom, k...) / element!(ec, ctx, k..., 0, a, b, c) - 1) < 1e-70 for k in ABCD)
+        end
+        # with the Gaussian: three-dimensional Gauss–Legendre sums in Float64
+        tab = I.gauss_table3(BigFloat, 1.4, 0.3, -8.0, 2.0, (0, 4), 5, (-3, 6)); bat = I.gauss_table3(BigFloat, 0.3, 1.4, -8.0, 2.0, (0, 4), 5, (-3, 6))
+        for (k, v) in ((0, 0, 0, 0) => 1.90732983208680e3, (2, 1, 0, 0) => 8.93419961374170e3, (0, 4, 2, 1) => 1.96873224252006e6)
+            @test abs(I.element_gauss(tab, ctx.binom, k...) / v - 1) < 1e-12
+            @test abs(I.element_gauss(tab, ctx.binom, k...) / I.element_gauss(bat, ctx.binom, k[2], k[1], k[3], k[4]) - 1) < 1e-70
+        end
+    end
+    # H₂⁺ with a valley and two one-sided sets: number type, bound and gain over the valley alone
+    sys = ThreeBody(("1836.152701", "1836.152701", "1"), coulomb(1, 1, -1)); a = 1836.152701 / 1837.152701
+    es = binary_exponents(ExponentSets([0.6695, a, a], [0.6695, 0.0, 0.0], [-2 * 5.9054 * 2.0, 0.6, 5.0]; η=[5.9054, 0.0, 0.0]))
+    kw = (stages=2:2, rule=FCRule(seeds=[(0, 0, 0, 0, 0)], jmax=0), io=devnull, auto_precision=false)
+    for (L, s, lo, hi) in ((0, 1, "-0.59713906312340", "-0.597135582326486"), (1, -1, "-0.596873738784279", "-0.596871538152990"))
+        w = run_fc(sys, es; L=L, symmetry=Exchange(s), kw...)[1].E
+        x = setprecision(() -> run_fc(sys, es; L=L, symmetry=Exchange(s), T=BigFloat, kw...)[1].E, BigFloat, 320)
+        @test parse(BigFloat, lo) < w < parse(BigFloat, hi)
+        @test abs(BigFloat(w) - x) < 1e-50
+    end
+    @test_throws ArgumentError ThreeBodyFC.check_exponents(ExponentSets([0.6, 1.0], [0.6, -0.5], [-9.0, 0.2]; η=[3.0, 0.0]))
+end
+
+@ts "gauss_table nodes are equally spaced (one rounded node left an error ∝ h)" begin
+    t = ThreeBodyFC.gauss_table(BigFloat, 1.4720001220703125, -95.15512084960938, 22.940000534057617, (1, 14), (-4, 7))
+    @test t.h > 1e-3
+end
+
+@ts "excited states without previous energies use the Cholesky path" begin
+    es = binary_exponents(ExponentSets([1.0, 1.0, 1.0], [1.0, 0.5, 0.25], [0.0, 0.0, 0.0]))
+    r = run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)), es; stages=1:3, nstates=6, symmetry=Exchange(1), io=devnull)
+    @test all(s -> s.method === :cholesky_lift && s.converged, r[end].states[2:end])
+    @test issorted([s.E for s in r[end].states])
 end
