@@ -18,17 +18,16 @@ end
 `H[r, j] = ⟨φ_{rows[r]}|H|φ_j⟩`, likewise `S` (size length(rows) × M).
 If `rows` is everything, symmetric matrices are returned (for each pair i < j only the side with fewer Hφ terms is computed).
 If `rows` is a subset, the raw unsymmetrized H is returned (used by `hermiticity`).
-With `packed=true` and BigFloat, the result is the packed lower triangle (`SymPacked`, about 1/3 of the memory; bit-identical values).
+With `packed=true` and BigFloat, the result is the packed lower triangle (`SymPacked`, about 1/3 of the memory; the same values).
 `progress > 0` prints the fraction of finished columns, elapsed and remaining time to `io` every `progress` seconds.
-`dscale = Ref{Any}(nothing)` (packed only) normalizes by the diagonal of S while filling (same operations as `diagonal_normalize`,
-bit-identical) and stores D = diag(S)^{−1/2} in `dscale[]`.
+`dscale = Ref{Any}(nothing)` normalizes by the diagonal of S while filling and stores D = diag(S)^{−1/2} in `dscale[]`.
 `spill_dirs = (dirH, dirS)` (packed only) puts H and/or S in memory-mapped files in these directories.
 
 An element is determined by "row basis (A,B,C,d,j,k) + column term shift (x,y,z,dd,R,jl,k')". Four steps:
-1. Count the distinct column shifts U and build the element index table (|U| × rows, Int32) per (shift, row).
+1. List the distinct column shifts and the distinct elements (`ElementTable`).
 2. For elements not in memory (`ctx.elems`), collect the kernels they need and compute those first in parallel (`prefetch`).
 3. Compute the missing elements in parallel (heaviest first); values also go to `ctx.elems` for the next stage.
-4. Fill the matrices by table lookup only (no hashing, no integrals).
+4. Fill the matrices, eight rows at a time (no hashing, no integrals).
 """
 function assemble(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::ExponentSets, basis::Vector{Key};
                   rows::AbstractVector{Int}=1:length(basis),
@@ -37,10 +36,8 @@ function assemble(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::ExponentS
                   spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing) where {T}
     tab = _filled_table(hd, ctx, es, basis; rows=rows, ntasks=ntasks, cache_cap=cache_cap, prefetch=prefetch,
                         release_cache=release_cache)
-    if packed && T === BigFloat && rows == 1:length(basis)
-        return _fill_packed(tab, length(basis), ntasks; progress=progress, io=io, spill_dirs=spill_dirs, dscale=dscale)
-    end
-    _fill_dense(tab, length(basis), rows, ntasks; progress=progress, io=io)
+    _fill(tab, [(j, 0, 0) for j in eachindex(basis)], ntasks; symmetric=rows == 1:length(basis), packed=packed, progress=progress, io=io,
+          spill_dirs=spill_dirs, dscale=dscale)
 end
 
 "Steps 1–3: build and fill the element table for rows `rows` × all columns."
@@ -58,7 +55,7 @@ function _filled_table(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::Expo
     if release_cache
         # Last stage: the integral memory (kernels and elements) is not needed again, so release it before allocating the
         # matrices. It is comparable in size to H+S; GC alone leaves the space in the heap, so malloc_trim returns it to the OS.
-        Integrals._clear!(ctx.store); Integrals._clear!(ctx.elems)
+        Integrals._clear!(ctx.store); Integrals._clear!(ctx.tables); Integrals._clear!(ctx.elems)
         _release!()
     end
     tab
@@ -92,14 +89,31 @@ end
 # (the S shift of column j is φ_j's own (A_j,B_j,C_j,d_j,0,j_j,k_j); log1 terms have R = 0). The number of distinct shifts |U|
 # is orders of magnitude below the number of column terms.
 
-"Element table: `idx[u, r]` is the element index for shift u and row r (columns contiguous per row)."
-struct ElementTable{T}
-    idx::Matrix{Int32}
+"Element table: element `_index(index, u, r)` belongs to shift u and row r."
+struct ElementTable{T,I}
+    index::I
     keys::Vector{NTuple{8,Int}}               # index → key
     vals::Vector{T}                           # index → value (filled by _compute_elements!)
     sofs::Vector{Int32}                       # S shift of column j
-    hterms::Vector{Vector{Tuple{Int32,T}}}    # H terms of column j (shift, coefficient), in Hφ order (summation order unchanged)
+    hterms::Vector{Vector{Tuple{Int32,T}}}    # H terms of column j (shift, coefficient)
 end
+ElementTable{T}(index::I, args...) where {T,I} = ElementTable{T,I}(index, args...)
+"Table of single elements, without rows and columns."
+_element_list(::Type{T}, keys::Vector{NTuple{8,Int}}) where {T} =
+    ElementTable{T}(nothing, keys, Vector{T}(undef, length(keys)), Int32[], Vector{Tuple{Int32,T}}[])
+
+# A key is a power part (the first five) and an exponent part (the last three). Both are numbered for all sums of a row and a shift.
+struct _PlaceIndex
+    rp::Vector{Int32}; rk::Vector{Int32}      # row → its power part, its exponent set
+    up::Vector{Int32}; uk::Vector{Int32}      # shift → its power part, its exponent set
+    power::Matrix{Int32}                      # power parts of shift and row → number of the sum
+    exps::Matrix{Int32}                       # exponent sets of row and shift → number of the sum
+    place::Matrix{Int32}                      # numbers of both sums → element
+end
+Base.@propagate_inbounds _index(x::_PlaceIndex, u, r) = x.place[x.power[x.up[u], x.rp[r]], x.exps[x.rk[r], x.uk[u]]]
+Base.@propagate_inbounds _index(x::Matrix{Int32}, u, r) = x[u, r]
+_nrows(x::_PlaceIndex) = length(x.rp); _nshifts(x::_PlaceIndex) = length(x.up)
+_nrows(x::Matrix) = size(x, 2); _nshifts(x::Matrix) = size(x, 1)
 
 _offset(m::Mono, kk, aa) = (m[1], m[2], m[3], m[4], 0, m[5], kk, aa)
 _offset(m::Mono6, kk, aa) = (m[1], m[2], m[3], m[4], m[5], m[6], kk, aa)
@@ -107,44 +121,66 @@ _offset(m::Mono6, kk, aa) = (m[1], m[2], m[3], m[4], m[5], m[6], kk, aa)
 # Use every 16th lock: SpinLocks are allocated 16 B apart, four per cache line, and contended lines bounce between threads.
 # All are kept alive while every 16th is used (freeing the others would let other small objects into the gaps).
 _spaced_locks(n::Int) = [Threads.SpinLock() for _ in 1:16n]
+
+"Distinct shifts of the columns, sorted by exponent set, with the numbers of the S shifts and the H terms."
+function _shifts(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, basis::Vector{Key}, ntasks::Int) where {K,T}
+    M = length(basis); found = [Set{NTuple{8,Int}}() for _ in 1:ntasks]
+    sof(b) = (b[1], b[2], b[3], b[4], 0, b[5], b[6], b[7])
+    @sync for (t, c) in enumerate(Iterators.partition(1:M, cld(M, ntasks)))
+        Threads.@spawn for j in c
+            push!(found[t], sof(basis[j])); for (m, kk, aa, _) in Hφ[j]; push!(found[t], _offset(m, kk, aa)); end
+        end
+    end
+    offs = sort!(collect(reduce(union!, found)); by=o -> (o[7], o[8], reverse(o[1:6])))     # in the order of the elements in the table
+    id = Dict(o => Int32(i) for (i, o) in enumerate(offs))
+    hterms = Vector{Vector{Tuple{Int32,T}}}(undef, M)
+    Threads.@threads for j in 1:M; hterms[j] = [(id[_offset(m, kk, aa)], c) for (m, kk, aa, c) in Hφ[j]]; end
+    offs, Int32[id[sof(b)] for b in basis], hterms
+end
+
+"(number of each, list by number) of the distinct values, in order."
+_numbered(xs) = (l = sort!(unique(xs)); d = Dict(x => Int32(i) for (i, x) in enumerate(l)); (Int32[d[x] for x in xs], l))
+
 function _element_table(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int) where {K,T}
-    M = length(basis); R = length(rows)
-    uid = Dict{NTuple{8,Int},Int32}(); offs = NTuple{8,Int}[]
-    getu(o) = get!(uid, o) do
-        push!(offs, o); Int32(length(offs))
+    offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
+    rp, rps = _numbered([(b[1], b[2], b[3], b[4], b[5]) for b in (basis[r] for r in rows)])
+    up, ups = _numbered([(o[1] + 1, o[2] + 1, o[3] + 1, o[4], o[6] + 4o[5]) for o in offs])
+    rk, uk = [Int32(basis[r][6]) for r in rows], [Int32(o[7]) for o in offs]
+    α, β, γ = es.α, es.β, es.γ; nk = length(α)
+    eid, exps = _numbered(vec([map(v -> reinterpret(Int, v[k] + v[l]), (α, β, γ)) for k in 1:nk, l in 1:nk])); eid = reshape(eid, nk, nk)
+    # Sums of power parts by their position in the box of all possible sums: positions add up as the powers do
+    lo = ntuple(i -> minimum(x -> x[i], rps) + minimum(x -> x[i], ups), Val(5))
+    len = ntuple(i -> maximum(x -> x[i], rps) + maximum(x -> x[i], ups) - lo[i] + 1, Val(5))
+    step = cumprod((1, len[1:4]...)); pos(x) = sum(x .* step)
+    lr, lu = pos.(rps), pos.(ups) .- pos(lo) .+ 1
+    number = zeros(Int32, prod(len))
+    for x in lr, y in lu; @inbounds number[x+y] = 1; end
+    powers = NTuple{5,Int}[]
+    for i in eachindex(number); number[i] == 0 || (push!(powers, Tuple(CartesianIndices(len)[i]) .+ lo .- 1); number[i] = length(powers)); end
+    power = Matrix{Int32}(undef, length(ups), length(rps))
+    Threads.@threads for p in eachindex(lr); for q in eachindex(lu); @inbounds power[q, p] = number[lr[p]+lu[q]]; end; end
+    # The sums in use, for every pair of a list of row parts and a list of shift parts (the lists of most exponent sets are the same)
+    lists(x, k) = (l = [Int32[] for _ in 1:nk]; for (a, b) in zip(x, k); push!(l[b], a); end; _numbered(map(y -> unique!(sort!(y)), l)))
+    (rl, rls), (ul, uls) = lists(rp, rk), lists(up, uk)
+    used = [fill(false, length(powers)) for _ in rls, _ in uls]
+    Threads.@threads for i in CartesianIndices(used)
+        w = used[i]; for p in rls[i[1]], q in uls[i[2]]; @inbounds w[power[q, p]] = true; end
     end
-    sofs = Int32[getu((b[1], b[2], b[3], b[4], 0, b[5], b[6], b[7])) for b in basis]
-    hterms = [Tuple{Int32,T}[(getu(_offset(m, kk, aa)), c) for (m, kk, aa, c) in Hφ[j]] for j in 1:M]
-    nU = length(offs)
-    idx = Matrix{Int32}(undef, nU, R)
-    # key → index: per-shard dictionaries, then (shard, index in shard) is converted to a global index
-    ns = 256
-    shards = [Dict{NTuple{8,Int},Int32}() for _ in 1:ns]; locks = _spaced_locks(ns)
-    α, β, γ = es.α, es.β, es.γ
-    @sync for c in Iterators.partition(1:R, cld(R, 4ntasks))
-        Threads.@spawn for r in c
-            b = basis[rows[r]]
-            @inbounds for u in 1:nU
-                o = offs[u]
-                key = (b[1] + o[1] + 1, b[2] + o[2] + 1, b[3] + o[3] + 1, b[4] + o[4], b[5] + o[6] + 4o[5],
-                       reinterpret(Int, α[b[6]] + α[o[7]]), reinterpret(Int, β[b[6]] + β[o[7]]), reinterpret(Int, γ[b[6]] + γ[o[7]]))
-                sh = Int(hash(key) % ns) + 1
-                lk = locks[16sh]; lock(lk); d = shards[sh]; id = get!(d, key, Int32(length(d) + 1)); unlock(lk)
-                idx[u, r] = Int32(sh - 1) << 23 | id
-            end
+    # the elements, one exponent part after the other
+    place = zeros(Int32, length(powers), length(exps)); count = zeros(Int, length(exps))
+    Threads.@threads for e in eachindex(exps)
+        c = @view place[:, e]; n = 0
+        for i in unique((rl[k], ul[l]) for l in 1:nk, k in 1:nk if eid[k, l] == e); c .|= used[i...]; end
+        for p in eachindex(c); c[p] == 0 || (c[p] = (n += 1)); end
+        count[e] = n
+    end
+    keys = Vector{NTuple{8,Int}}(undef, sum(count)); base = cumsum([0; count])
+    Threads.@threads for e in eachindex(exps)
+        for p in eachindex(powers)
+            place[p, e] == 0 || (place[p, e] += base[e]; keys[place[p, e]] = (powers[p]..., exps[e]...))
         end
     end
-    maximum(length, shards) < 2^23 || error("too many distinct elements (at most 2^23 per shard)")
-    base = cumsum([0; length.(shards)[1:end-1]])
-    keys = Vector{NTuple{8,Int}}(undef, sum(length, shards))
-    for sh in 1:ns, (k, id) in shards[sh]; keys[base[sh]+id] = k; end
-    Threads.@threads for r in 1:R
-        @inbounds for u in 1:nU
-            x = idx[u, r]
-            idx[u, r] = Int32(base[(x >> 23) + 1]) + (x & Int32(2^23 - 1))
-        end
-    end
-    ElementTable{T}(idx, keys, Vector{T}(undef, length(keys)), sofs, hterms)
+    ElementTable{T}(_PlaceIndex(rp, rk, up, uk, power, eid, place), keys, Vector{T}(undef, length(keys)), sofs, hterms)
 end
 
 # Direct table (L ≥ 1 or the r₁₂ Gaussian). Values are filled when the table is built (no kernel prefetch of _compute_elements!).
@@ -153,17 +189,11 @@ end
 # parallel and only read afterwards. Keys are the 8-tuple plus (η, a, c); values are Σ w × element(A+p, B+q, C+s, …).
 function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int, L::Int, ctx::IntegralContext{T};
                                unnatural::Bool=false) where {T}
-    M = length(basis); R = length(rows)
-    uid = Dict{NTuple{8,Int},Int32}(); offs = NTuple{8,Int}[]
-    getu(o) = get!(uid, o) do
-        push!(offs, o); Int32(length(offs))
-    end
-    sofs = Int32[getu((b[1], b[2], b[3], b[4], 0, b[5], b[6], b[7])) for b in basis]
-    hterms = [Tuple{Int32,T}[(getu(_offset(m, kk, aa)), c) for (m, kk, aa, c) in Hφ[j]] for j in 1:M]
+    R = length(rows); offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
     nU = length(offs)
     idx = Matrix{Int32}(undef, nU, R)
     α, β, γ, η = es.α, es.β, es.γ, es.η
-    # key → index with per-shard dictionaries in parallel, as in _element_table
+    # key → index with per-shard dictionaries in parallel
     ns = 256
     shards = [Dict{NTuple{11,Int},Int32}() for _ in 1:ns]; locks = _spaced_locks(ns)
     @sync for c in Iterators.partition(1:R, cld(R, 4ntasks))
@@ -241,7 +271,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
         end
         bkeys = sort!(collect(reduce(union!, loc)))
         bid = Dict(k => Int32(i) for (i, k) in enumerate(bkeys))
-        btab = ElementTable{T}(Matrix{Int32}(undef, 0, 0), bkeys, Vector{T}(undef, length(bkeys)), Int32[], Vector{Tuple{Int32,T}}[])
+        btab = _element_list(T, bkeys)
         isempty(bkeys) || _compute_elements!(btab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
         Threads.@threads for i in eachindex(keys)
             local k = keys[i]
@@ -290,8 +320,7 @@ end
 
 """
 Fill the values of the table: for elements not in memory, compute the needed kernels first in parallel (`prefetch`), then the
-elements in parallel, heaviest first. After the prefetch the elements read the kernel store without locks, so nothing else may
-write to it: concurrent calls on the same context take turns (`store.excl`).
+elements in parallel (`elements_by_sets`). Concurrent calls on the same context take turns (`store.excl`).
 """
 _compute_elements!(tab::ElementTable, ctx::IntegralContext, ntasks::Int, cache_cap::Int; prefetch::Bool=true) =
     lock(() -> _compute_elements_excl!(tab, ctx, ntasks, cache_cap; prefetch=prefetch), ctx.store.excl)
@@ -309,9 +338,9 @@ function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, 
     wt(id) = (k = tab.keys[id]; k[1] + k[2] + k[3] + abs(k[4]) + 4(k[5] & 3))
     sort!(todo; by=wt, rev=true)
     # hand out elements heaviest first with an atomic counter; each task returns its local memory
-    run(f, list=todo; kfrozen=false) = begin
+    run(f, list=todo) = begin
         next = Threads.Atomic{Int}(1)
-        ecs = [ElementCache{T}(; cap=cache_cap, kfrozen=kfrozen) for _ in 1:ntasks]
+        ecs = [ElementCache{T}(; cap=cache_cap) for _ in 1:ntasks]
         @sync for t in 1:ntasks
             Threads.@spawn begin
                 ec = ecs[t]
@@ -328,8 +357,7 @@ function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, 
         get(ENV, "TBFC_ECDIAG", "") == "1" && _ecdiag(ecs, ctx)
         return tab
     end
-    # Elements differing only in J (same (A,B,C,D; a,b,c)) use the same kernels and share monomial sums, so each group is
-    # done once (kernel recording and element computation; bit-identical to one at a time).
+    # Elements differing only in J (same (A,B,C,D; a,b,c)) use the same kernels and share the sums, so each group is done once.
     groups = Dict{NTuple{8,Int},Vector{Int}}()
     for id in todo                              # todo is heaviest first; groups in the order of their first element
         k = tab.keys[id]
@@ -337,20 +365,17 @@ function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, 
     end
     gl = collect(values(groups)); sort!(gl; by=g -> wt(g[1]), rev=true)
     jmax = [maximum(id -> tab.keys[id][5], g) for g in gl]
-    if prefetch
-        # Collect the needed kernel keys task-locally (no element arithmetic) and compute them in parallel first. The shared
-        # kernel memory is then read-only, so element computation reads kernels without locks.
-        rec = _recording_context(ctx)
-        prefetch_kernels!(ctx, rec, run((ec, gi) -> (k = tab.keys[gl[gi][1]];
-                                                     _record_element!(ec, rec, (k[1], k[2], k[3], k[4], jmax[gi], k[6], k[7], k[8]))),
-                                        eachindex(gl)), ntasks)
+    fill!(g, v) = for id in g; tab.vals[id] = _store_put!(ctx.elems, tab.keys[id], v[tab.keys[id][5]+1]); end
+    if !prefetch                                # one at a time (for checks); the same values
+        run((ec, gi) -> (k = tab.keys[gl[gi][1]]; fill!(gl[gi], elements_upto!(ec, ctx, k[1], k[2], k[3], k[4], jmax[gi], reinterpret.(Float64, k[6:8])...))),
+            eachindex(gl))
+        return tab
     end
-    run((ec, gi) -> begin
-            g = gl[gi]; k = tab.keys[g[1]]
-            v = elements_upto!(ec, ctx, k[1], k[2], k[3], k[4], jmax[gi],
-                               reinterpret(Float64, k[6]), reinterpret(Float64, k[7]), reinterpret(Float64, k[8]))
-            for id in g; tab.vals[id] = v[tab.keys[id][5]+1]; end
-        end, eachindex(gl); kfrozen=prefetch)
+    bys = Dict{NTuple{3,Int},Vector{Int}}()
+    for gi in eachindex(gl); push!(get!(() -> Int[], bys, tab.keys[gl[gi][1]][6:8]), gi); end
+    es = sort!(collect(bys); by=first)
+    elements_by_sets((i, k, v) -> fill!(gl[es[i][2][k]], v), ctx, ctx.tables,
+                     [(reinterpret.(Float64, e), [(tab.keys[gl[gi][1]][1:4]..., jmax[gi]) for gi in gis]) for (e, gis) in es], ntasks)
     tab
 end
 
@@ -370,202 +395,96 @@ function _ecdiag(ecs, ctx)
     flush(stdout)
 end
 
-# Fill dense matrices; the summation order is the order of the column terms (Hφ). With all rows, H is symmetric and only one
-# side per pair i < j is computed (`_hside`); with a subset of rows everything (raw unsymmetrized H).
-function _fill_dense(tab::ElementTable{T}, M::Int, rows, ntasks::Int; progress::Real=0, io::IO=stdout) where {T}
-    R = length(rows)
-    full = rows == 1:M
-    H = zeros(T, R, M); S = zeros(T, R, M)
-    idx, vals = tab.idx, tab.vals
-    nt = length.(tab.hterms)
-    done = Threads.Atomic{Int}(0)
-    timer = _progress_timer(done, M, progress, io)
-    next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:ntasks
-        Threads.@spawn while (jj = Threads.atomic_add!(next, 1)) <= M
-            su = tab.sofs[jj]; ht = tab.hterms[jj]
-            @inbounds for r in 1:R
-                S[r, jj] = vals[idx[su, r]]
-                full && r != jj && _hside(nt, r, jj) != jj && continue
-                h = zero(T)
-                for (u, c) in ht
-                    h += c * vals[idx[u, r]]
-                end
-                H[r, jj] = h
-            end
-            Threads.atomic_add!(done, 1)
-        end
+# --- Filling the matrices ---------------------------------------------------------
+#
+# A function is φ_j, or φ_j + s φ_j' with exchange symmetry. H_ab = Σ_u ⟨φ_a|u⟩ c_u over the terms (u, c_u) of Hφ_b; eight rows a are done
+# together: their elements for all shifts u are laid side by side, and a term is one operation on eight numbers. H is symmetric up to
+# rounding, so of each pair the function with fewer terms is the column (`symmetric`). Sums carry the digits of the kernel sums.
+struct _Function{W}
+    u::Vector{Int32}; c::Vector{W}            # terms of Hφ
+    s::NTuple{3,Int32}                        # S shifts of φ_j and φ_j', sign s (0 without the second)
+end
+function _Function{W}(tab::ElementTable, (j, j2, sgn)) where {W}
+    t = [(u, _towide(W, c)) for (u, c) in tab.hterms[j]]
+    sgn == 0 || append!(t, [(u, sgn * _towide(W, c)) for (u, c) in tab.hterms[j2]])
+    sort!(t; by=first, alg=MergeSort)
+    u = Int32[]; c = W[]
+    for (v, x) in t; !isempty(u) && u[end] == v ? (c[end] += x) : (push!(u, v); push!(c, x)); end
+    _Function{W}(u, c, (tab.sofs[j], sgn == 0 ? 0 : tab.sofs[j2], sgn))
+end
+@inline function _shift_sum(f::_Function{W}, w) where {W}
+    x = WideVec(zero(W))
+    @inbounds for t in eachindex(f.u); x += loadgroup(w, f.u[t]) * WideVec(f.c[t]); end
+    s = loadgroup(w, f.s[1])
+    f.s[3] == 0 || (s2 = loadgroup(w, f.s[2]); s = f.s[3] > 0 ? s + s2 : s - s2)
+    x, s
+end
+
+_store!(A::SymPacked, i, j, x) = (_put!(_el(A, i, j), x); nothing)
+_store!(A::Matrix{T}, i, j, x) where {T} = (@inbounds A[i, j] = _fromwide(T, x); nothing)
+"Copy the lower triangle to the upper one."
+function _mirror!(A::Matrix)
+    n = size(A, 1); nb = 64
+    Threads.@threads :dynamic for J in 1:nb:n
+        for I in J:nb:n, j in J:min(J + nb - 1, n), i in max(I, j + 1):min(I + nb - 1, n); @inbounds A[j, i] = A[i, j]; end
     end
-    timer === nothing || close(timer)
-    full || return (H, S)
-    @inbounds for j in 1:M, i in 1:j-1
-        _hside(nt, i, j) == j ? (H[j, i] = H[i, j]) : (H[i, j] = H[j, i])
-    end
-    (H, S)
+    A
 end
 
 """
-Side used for H_ij = H_ji (i ≠ j): the column c with fewer Hφ terms, against the other row (larger index on ties).
-Returns c (H[other, c] = Σ over Hφ_c). H is analytically symmetric, so both sides differ only by rounding.
+    _fill(tab, list, ntasks; symmetric, packed, progress, io, spill_dirs, dscale) -> (H, S)
+
+`list`: the functions (j, 0, 0) or (j, j', s) that are the columns. With `symmetric` they are also the rows, in the same order.
 """
-@inline function _hside(nt, i, j)
-    lo, hi = minmax(i, j)
-    @inbounds nt[lo] < nt[hi] ? lo : hi
-end
-
-# Fill packed storage. The task for column j writes, for pairs i ≤ j, ⟨φ_i|Hφ_j⟩ or ⟨φ_j|Hφ_i⟩ (side with fewer terms, `_hside`)
-# to the lower triangle (j, i) (same values and operation order as dense, bit-identical). Products and sums use in-place MPFR.
-# Element values and H coefficients are copied into contiguous MPFR structs (PackedMatrix) and passed as pointers (a BigFloat
-# object is checked on every call and lives at scattered heap addresses).
-function _fill_packed(tab::ElementTable{BigFloat}, M::Int, ntasks::Int; progress::Real=0, io::IO=stdout,
-                      spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing)
-    p = precision(BigFloat)
-    H = SymPacked(M; precision=p, dir=spill_dirs[1]); S = SymPacked(M; precision=p, dir=spill_dirs[2])
-    idx = tab.idx
-    nt = length.(tab.hterms)
-    PV = PackedMatrix(length(tab.vals), 1; precision=p)
-    off = cumsum([0; nt[1:end-1]])
-    PC = PackedMatrix(max(sum(nt), 1), 1; precision=p)
-    hu = [Int32[u for (u, _) in t] for t in tab.hterms]
-    Threads.@threads for i in eachindex(tab.vals); PV[i, 1] = tab.vals[i]; end
-    Threads.@threads for j in 1:M
-        for (t, (_, c)) in enumerate(tab.hterms[j]); PC[off[j] + t, 1] = c; end
-    end
-    # when normalizing while filling, build D first from the diagonal S_ii (same values as filled; same formula as diagonal_scale!)
-    D = dscale === nothing ? BigFloat[] : [inv(sqrt(PV[idx[tab.sofs[i], i], 1])) for i in 1:M]
-    sc = dscale !== nothing
-    done = Threads.Atomic{Int}(0)
-    timer = _progress_timer(done, M, progress, io)
-    # hand out packed columns ii (rows jj ≥ ii, contiguous in memory); column length is M − ii + 1, so small ii (long columns) first
-    next = Threads.Atomic{Int}(1)
-    GC.@preserve H S PV PC @sync for _ in 1:ntasks
-        Threads.@spawn begin
-            h1, tmp = BigFloat(0; precision=p), BigFloat(; precision=p)
-            GC.@preserve h1 tmp begin
-                ph, pt = mpfr_ptr(h1), mpfr_ptr(tmp)
-                while (ii = Threads.atomic_add!(next, 1)) <= M
-                    @inbounds for jj in ii:M
-                        mpfr_set!(_el(S, jj, ii), _el(PV, idx[tab.sofs[jj], ii], 1))
-                        if ii == jj || _hside(nt, ii, jj) == jj
-                            _hsum!(ph, pt, hu[jj], off[jj], idx, ii, PV, PC)       # ⟨φ_i|Hφ_j⟩
-                        else
-                            _hsum!(ph, pt, hu[ii], off[ii], idx, jj, PV, PC)       # ⟨φ_j|Hφ_i⟩
-                        end
-                        mpfr_set!(_el(H, jj, ii), ph)
-                        sc && _scale_el!(S, H, D, jj, ii)
-                    end
-                    Threads.atomic_add!(done, 1)
-                end
-            end
-        end
-    end
-    timer === nothing || close(timer)
-    sc && (dscale[] = D)
-    (H, S)
-end
-
-"Multiply element (i, j) (i ≥ j) of S, H by D_i then D_j (same order and rounding as `diagonal_scale!`)."
-@inline function _scale_el!(S::SymPacked, H::SymPacked, D::Vector{BigFloat}, i::Int, j::Int)
-    for P in (S, H)
-        x = _el(P, i, j); mpfr_mul!(x, D[i], x); mpfr_mul!(x, x, D[j])
-    end
-end
-
-# Memory latency of the scattered reads of PV dominates; prefetch the PV elements (two lines) of term t+D and the idx of term
-# t+2D during the product of term t (an MPFR product is a long call that out-of-order execution does not look past).
-# A fused multiply-add is not faster here and would change the rounding.
-const _PFD = 4
-"Prefetch the cache line at address p (llvm.prefetch, read, locality 3)."
-@inline _pf(p::Ptr) = Base.llvmcall(("""
-    declare void @llvm.prefetch.p0(ptr, i32, i32, i32)
-    define void @entry(i64 %0) #0 {
-      %p = inttoptr i64 %0 to ptr
-      call void @llvm.prefetch.p0(ptr %p, i32 0, i32 3, i32 1)
-      ret void
-    }
-    attributes #0 = { alwaysinline }""", "entry"), Cvoid, Tuple{UInt64}, UInt64(p))
-@inline _pf_el(P, i) = (q = _el(P, i, 1); for o in 0:64:8P.stride-1; _pf(q + o); end)   # all lines of an element
-@inline _pf_idx(idx, u, r) = _pf(pointer(idx, Int(u) + (r - 1) * size(idx, 1)))
-"h = Σ_t c_t · v[idx[u_t, r]] (coefficients from rows o+t of PC, values from PV; one rounding per product and per sum, like h += c*v)."
-@inline function _hsum!(h::Ptr{BigFloat}, tmp::Ptr{BigFloat}, us::Vector{Int32}, o::Int, idx, r, PV, PC)
-    ccall((:mpfr_set_zero, :libmpfr), Cvoid, (Ptr{BigFloat}, Cint), h, 1)   # +0 (same as zero(T))
-    n = length(us)
-    @inbounds for t in 1:n
-        t + 2 * _PFD <= n && _pf_idx(idx, us[t+2 * _PFD], r)
-        t + _PFD <= n && _pf_el(PV, idx[us[t+_PFD], r])
-        mpfr_mul!(tmp, _el(PC, o + t, 1), _el(PV, idx[us[t], r], 1)); mpfr_add!(h, h, tmp)
-    end
-    h
-end
-
-# Fill the matrices of the exchange-symmetrized basis Φ_a = φ_{r_a} + s·φ_{P r_a} (r = representatives) directly in packed
-# storage; the table rows are the representatives only. H' is analytically symmetric (PHP = H), so one side per pair a ≥ b is
-# computed: the side whose column terms (Hφ_r and Hφ_{Pr}) are fewer, against the other row (larger index on ties, as `_hside`).
-# S' likewise (S_{a,Pb} and S_{b,Pa} have mirror keys under r₁ ↔ r₂ and differ only by rounding). Only two packed M/2 matrices
-# are allocated, compared with the dense path (representative rows × all columns, then (H' + H'ᵀ)/2).
-function _fill_packed_exchange(tab::ElementTable{BigFloat}, reps::Vector{Int}, mirror::Vector{Int}, sgn::Int, ntasks::Int;
-                               progress::Real=0, io::IO=stdout,
-                               spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing)
-    p = precision(BigFloat)
-    Mx = length(reps)
-    H = SymPacked(Mx; precision=p, dir=spill_dirs[1]); S = SymPacked(Mx; precision=p, dir=spill_dirs[2])
-    idx = tab.idx
-    nt = length.(tab.hterms)
-    ntx = [nt[r] + nt[mirror[r]] for r in reps]
-    PV = PackedMatrix(length(tab.vals), 1; precision=p)
-    off = cumsum([0; nt[1:end-1]])
-    PC = PackedMatrix(max(sum(nt), 1), 1; precision=p)
-    hu = [Int32[u for (u, _) in t] for t in tab.hterms]
-    Threads.@threads for i in eachindex(tab.vals); PV[i, 1] = tab.vals[i]; end
-    Threads.@threads for j in eachindex(tab.hterms)
-        for (t, (_, c)) in enumerate(tab.hterms[j]); PC[off[j] + t, 1] = c; end
-    end
-    addsub! = sgn > 0 ? mpfr_add! : mpfr_sub!
-    # when normalizing while filling, build D first (with the same two operations as when filling S'_aa)
-    sc = dscale !== nothing
-    D = BigFloat[]
-    if sc
-        D = Vector{BigFloat}(undef, Mx)
-        Threads.@threads for a in 1:Mx
-            ra = reps[a]; pa = mirror[ra]
-            x = BigFloat(; precision=p)
-            GC.@preserve x begin
-                mpfr_set!(mpfr_ptr(x), _el(PV, idx[tab.sofs[ra], a], 1))
-                addsub!(mpfr_ptr(x), mpfr_ptr(x), _el(PV, idx[tab.sofs[pa], a], 1))
-            end
+function _fill(tab::ElementTable{T}, list, ntasks::Int; symmetric::Bool, packed::Bool=false, progress::Real=0, io::IO=stdout,
+               spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing) where {T}
+    V = _kq_vector(T); W = eltype(V)
+    R, N = _nrows(tab.index), length(list)
+    vals = Vector{W}(undef, length(tab.vals)); Threads.@threads for i in eachindex(vals); vals[i] = _towide(W, tab.vals[i]); end
+    funs = Vector{_Function{W}}(undef, N); Threads.@threads for j in 1:N; funs[j] = _Function{W}(tab, list[j]); end
+    order = symmetric ? sortperm(funs; by=f -> length(f.u)) : collect(1:N)
+    D = W[]
+    if symmetric && dscale !== nothing
+        D = Vector{W}(undef, N)
+        Threads.@threads for a in 1:N
+            u, u2, sgn = funs[a].s; x = vals[_index(tab.index, u, a)]
+            sgn == 0 || (x += sgn * vals[_index(tab.index, u2, a)])
             D[a] = inv(sqrt(x))
         end
+        dscale[] = T[_fromwide(T, x) for x in D]
     end
-    done = Threads.Atomic{Int}(0)
-    timer = _progress_timer(done, Mx, progress, io)
-    next = Threads.Atomic{Int}(1)
-    GC.@preserve H S PV PC @sync for _ in 1:ntasks
+    H, S = symmetric && packed && T === BigFloat ? map(d -> SymPacked(N; precision=precision(BigFloat), dir=d), spill_dirs) :
+           (Matrix{T}(undef, R, N), Matrix{T}(undef, R, N))
+    _fill_rows!(H, S, tab.index, vals, funs, order, D, V, ntasks, symmetric, progress, io)
+    symmetric && H isa Matrix && (_mirror!(H); _mirror!(S))
+    (H, S)
+end
+function _fill_rows!(H, S, index, vals::Vector{W}, funs::Vector{_Function{W}}, order, D, ::Type{V}, ntasks, symmetric, progress, io) where {W,V}
+    R, N, U = _nrows(index), length(funs), _nshifts(index)
+    done = Threads.Atomic{Int}(0); timer = _progress_timer(done, R, progress, io)
+    next = Threads.Atomic{Int}(cld(R, 8))     # the last rows first: they have the most columns
+    @sync for _ in 1:ntasks
         Threads.@spawn begin
-            h1, h2, tmp = BigFloat(0; precision=p), BigFloat(0; precision=p), BigFloat(; precision=p)
-            GC.@preserve h1 h2 tmp begin
-                p1, p2, pt = mpfr_ptr(h1), mpfr_ptr(h2), mpfr_ptr(tmp)
-                while (a = Threads.atomic_add!(next, 1)) <= Mx   # packed column a (rows b ≥ a, contiguous); long columns (small a) first, as in _fill_packed
-                    ra = reps[a]; pa = mirror[ra]
-                    @inbounds for b in a:Mx
-                        rb = reps[b]; pb = mirror[rb]
-                        mpfr_set!(_el(S, b, a), _el(PV, idx[tab.sofs[rb], a], 1))
-                        addsub!(_el(S, b, a), _el(S, b, a), _el(PV, idx[tab.sofs[pb], a], 1))
-                        if a == b || (ntx[a] < ntx[b] ? a : b) == b
-                            _hsum!(p1, pt, hu[rb], off[rb], idx, a, PV, PC)        # ⟨φ_{r_a}|Hφ_{r_b}⟩
-                            _hsum!(p2, pt, hu[pb], off[pb], idx, a, PV, PC)        # ⟨φ_{r_a}|Hφ_{P r_b}⟩
-                        else
-                            _hsum!(p1, pt, hu[ra], off[ra], idx, b, PV, PC)        # ⟨φ_{r_b}|Hφ_{r_a}⟩
-                            _hsum!(p2, pt, hu[pa], off[pa], idx, b, PV, PC)        # ⟨φ_{r_b}|Hφ_{P r_a}⟩
-                        end
-                        addsub!(_el(H, b, a), p1, p2)
-                        sc && _scale_el!(S, H, D, b, a)
+            w = V(undef, 8U)
+            while (g = Threads.atomic_sub!(next, 1)) >= 1
+                rows = 8g-7:min(8g, R)
+                at(q) = symmetric ? order[q] : q
+                lanes(f, z) = WideVec{length(z.c.d)}(join_lanes(ntuple(l -> (@inline; l <= length(rows) ? f(at(rows[l])).c : z.c), Val(8))))
+                @inbounds for u in 1:U; storegroup!(w, lanes(a -> (@inline; @inbounds vals[_index(index, u, a)]), zero(W)), u); end
+                scale = isempty(D) ? WideVec(one(W)) : lanes(a -> D[a], one(W))
+                for q in 1:(symmetric ? last(rows) : N)
+                    b = at(q); x, s = _shift_sum(funs[b], w)
+                    isempty(D) || (d = scale * WideVec(D[b]); x *= d; s *= d)
+                    for (l, p) in enumerate(rows)
+                        symmetric && p < q && continue
+                        i, j = symmetric ? (max(at(p), b), min(at(p), b)) : (p, b)
+                        _store!(H, i, j, x[l]); _store!(S, i, j, s[l])
                     end
-                    Threads.atomic_add!(done, 1)
                 end
+                Threads.atomic_add!(done, length(rows))
             end
         end
     end
     timer === nothing || close(timer)
-    sc && (dscale[] = D)
-    (H, S)
+    nothing
 end

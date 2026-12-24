@@ -7,13 +7,14 @@ module ThreeBodyFC
 
 using LinearAlgebra
 using MultiFloats
+using WideFloats: Wide256, Wide512, Wide1024, WideFloat, WideVec, join_lanes, loadgroup, storegroup!
 using Printf
 using HighPrecisionLinearAlgebra
-using HighPrecisionLinearAlgebra: _el     # element pointers of packed storage (inner assembly loops)
+using HighPrecisionLinearAlgebra: _el, _put!     # element pointers of packed storage and storing a WideFloat there
 
 include("integrals.jl")          # lowest layer: element integrals (submodule independent of the FC method)
 using .Integrals
-using .Integrals: _big, _tobig, _abgrid, _split_nodes, _recording_context, _record_element!, _store_get   # internal parts used by assembly and the driver
+using .Integrals: _big, _tobig, _abgrid, _split_nodes, _store_get, _store_put!, _workbits, _kq_vector, _towide, _fromwide, elements_by_sets   # internal parts used by assembly and the driver
 import .Integrals: describe      # each layer adds methods to this generic describe
 
 include("angular.jl")          # angular weights for L ≥ 1 (submodule)
@@ -45,7 +46,7 @@ export CholeskyInverseIteration, CanonicalCut, PivotedSubset
 export run_fc, count_basis, optimize_alpha, optimize_exponents, auto_exponents, auto_w2, w2_rule, set_rule, theory_sets, default_sets, auto_form, auto_basis, auto_gaussr, late_greedy, thresholds, pair_scales, energy_error, hermiticity, default_exponents, default_symmetry, fmt, compare, load_results, load_wavefunction
 export expectation, DistancePower, TotalEnergy, KineticEnergy, PotentialEnergy, Delta, Cusp, variance, temple, distribution
 export expectation_quad, InverseSquare, DrachmanDelta12, DrachmanDelta, KineticQuad, PairAxis, quad_type
-export Float64x2, Float64x3, Float64x4
+export WideFloat, Wide256, Wide512, Wide1024, Float64x2, Float64x3, Float64x4
 
 """
     ThreeBodyFC.Experimental
@@ -61,5 +62,8 @@ export P4, LaplacianProduct, EnergyMinusVSquared, Retardation, ArakiSucherPart, 
     relativistic_correction, araki_sucher, qed_correction, breit_pauli, fine_structure, spin_hamiltonian,
     short_range_sets, bethe_intermediate, bethe_spectrum, bethe_log, bethe_logarithm, qed_leading, complex_rotation
 end
+
+# Compile a calculation with the default number type while the package is precompiled (more than a minute at the first call otherwise)
+ccall(:jl_generating_output, Cint, ()) == 1 && run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); stages=1:2, io=devnull)
 
 end

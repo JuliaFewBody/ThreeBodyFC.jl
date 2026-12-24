@@ -67,7 +67,7 @@ A constant of the Hamiltonian from its string in the working precision `T` (acce
 """
 function exact(::Type{T}, s::AbstractString) where {T}
     s == "Inf" && return T(Inf)
-    setprecision(BigFloat, max(precision(BigFloat), 512)) do
+    setprecision(BigFloat, max(precision(BigFloat), 1152)) do
         if occursin('/', s)
             a, b = split(s, '/')
             return T(BigFloat(a) / BigFloat(b))

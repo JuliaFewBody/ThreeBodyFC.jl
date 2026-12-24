@@ -76,7 +76,7 @@ function gauss_table(::Type{T}, a::Float64, c::Float64, η::Float64, pr::NTuple{
     (pmin, pmax), (qmin, qmax) = pr, qr
     a > 0 || throw(ArgumentError("a > 0 required (a=$a)"))
     (η > 0 || c > 0) || throw(ArgumentError("η > 0 or c > 0 required (c=$c, η=$η)"))
-    Pt = T === BigFloat ? precision(BigFloat) : 4 * 53
+    Pt = max(_workbits(T), 212)
     prec = Pt + 64 + 6 * max(0, -qmin)            # margin for the downward recurrence (about log₂(aR) bits per step)
     setprecision(BigFloat, prec) do
         ab, cb, ηb = BigFloat(a), BigFloat(c), BigFloat(η)

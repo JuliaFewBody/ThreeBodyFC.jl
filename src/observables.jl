@@ -307,14 +307,14 @@ function expectation(sys::ThreeBody, wf, ops::AbstractVector{<:Observable}; T::T
             tab = _element_table(Oφ, es, basis, 1:M, ntasks)
             _compute_elements!(tab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
         end
-        nU = size(tab.idx, 1)
+        nU = _nshifts(tab.index)
         # g_u = Σ_i c_i ⟨φ_i|u⟩ (per shift u; partial sums per thread)
         parts = [zeros(T, nU) for _ in 1:ntasks]
         @sync for (t, rr) in enumerate(Iterators.partition(1:M, cld(M, ntasks)))
             Threads.@spawn begin
                 local gp = parts[t]            # different name from the outer variable (shared through the closure otherwise)
                 @inbounds for i in rr, u in 1:nU
-                    gp[u] += c[i] * tab.vals[tab.idx[u, i]]
+                    gp[u] += c[i] * tab.vals[_index(tab.index, u, i)]
                 end
             end
         end
@@ -867,6 +867,7 @@ end
 _mantissa_bits(::Type{Float64}) = 53
 _mantissa_bits(::Type{MultiFloat{Float64,K}}) where {K} = 53K
 _mantissa_bits(::Type{BigFloat}) = precision(BigFloat)
+_mantissa_bits(::Type{T}) where {T<:WideFloat} = precision(T)
 
 const _QUAD_MARGIN = 64
 

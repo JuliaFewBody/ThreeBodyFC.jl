@@ -8,7 +8,7 @@
 # Yukawa terms (ExpTerm) change form under the rotation and are not supported.
 
 """
-    complex_rotation(sys, es; θs, window=nothing, maxwidth=Inf, refine=[], stages=1:3, T=Float64x4, io=stdout, kwargs...)
+    complex_rotation(sys, es; θs, window=nothing, maxwidth=Inf, refine=[], stages=1:3, T=Wide256, io=stdout, kwargs...)
         -> Vector{NamedTuple}
 
 Complex eigenvalues per stage and angle θ (radians) in the basis of `run_fc`; the elements are (n, M, θ, E, Eref).
@@ -18,7 +18,7 @@ Complex eigenvalues per stage and angle θ (radians) in the basis of `run_fc`; t
 - Other keywords (L, symmetry, rule, logvar, unnatural, …) are passed to `run_fc`.
 """
 function complex_rotation(sys::ThreeBody, es0::ExponentSets; θs, window=nothing, maxwidth::Real=Inf, refine=ComplexF64[],
-                          stages=1:3, T::Type=Float64x4, io::IO=stdout, refine_iters::Int=30, fast::Bool=true,
+                          stages=1:3, T::Type=Wide256, io::IO=stdout, refine_iters::Int=30, fast::Bool=true,
                           ozaki_min::Int=512, kwargs...)
     out = NamedTuple[]
     hook = m -> begin
@@ -91,7 +91,7 @@ function complex_rotation(sys::ThreeBody, es0::ExponentSets; θs, window=nothing
     out
 end
 
-# e^{ix} in the working type (via BigFloat, as MultiFloats has no sincos)
+# e^{ix} in the working type (via BigFloat)
 _cis(::Type{TT}, x::Real) where {TT} = (c = setprecision(() -> cis(BigFloat(x)), BigFloat, max(precision(BigFloat), 320));
                                          Complex{TT}(TT(real(c)), TT(imag(c))))
 

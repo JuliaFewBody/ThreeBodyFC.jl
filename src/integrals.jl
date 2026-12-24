@@ -19,19 +19,23 @@ module Integrals
 
 using MultiFloats
 using Printf
-using WideFloats: WideFloats, WideFloat, WideVec, WideVector, groups, loadgroup, storegroup!
+using SIMD: Vec
+using WideFloats: Wide256, WideFloat, WideVec, WideVector, carryfixed, fromfixed, groups, join_lanes, loadgroup, mulfixed, storegroup!
 using HighPrecisionLinearAlgebra: mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_set!
 
 export KernelEngine, KernelQuadrature, kernels, IntegralContext, ElementCache, element!, element_split!, elements_upto!,
        prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_range
 
+"Bits of the working type."
+_workbits(::Type{T}) where {T} = T === BigFloat ? precision(BigFloat) : T <: WideFloat ? precision(T) : round(Int, -log2(Float64(eps(T))))
+
 "An extended-precision value as BigFloat (Float64x4 exactly, as the sum of its limbs)."
 _tobig(x) = hasproperty(x, :_limbs) ? sum(BigFloat.(x._limbs)) : BigFloat(x)
 
-# --- Constants at integer arguments (computed in BigFloat with 64 bits more than the working precision, at least 512, then rounded to T)
+# --- Constants at integer arguments (computed in BigFloat with 64 bits more than the working precision, at least 1152, then rounded to T)
 # Their precision must follow the working precision: fixed 512-bit constants produced spurious eigenvalues once the smallest
 # eigenvalue of S fell below their error.
-_bigprec() = max(512, precision(BigFloat) + 64)
+_bigprec() = max(1152, precision(BigFloat) + 64)
 _big(f) = setprecision(f, BigFloat, _bigprec())
 _euler() = BigFloat(Base.MathConstants.eulergamma)     # MPFR computes it at the current precision
 gamma_inv(::Type{T}, R::Int) where {T} = T(_big(() -> inv(BigFloat(factorial(BigInt(R - 1))))))
@@ -50,8 +54,8 @@ abstract type KernelEngine end
     KernelQuadrature(Q; h, slo, shi, cut)
 
 Kernels by the trapezoidal rule in s = ln t. The integrand is positive (no cancellation), so the precision of `Q` is reached.
-`Q = Float64x4` (default): h = 1/12 (discretization error e^{−2π²/h} ≈ 1e-103), s ∈ [−190, 200], cut = 170.
-`Q = BigFloat` with b = `precision(BigFloat)` bits at construction: h = 2π²/(b ln 2 + 100), cut = b ln 2 + 20,
+`Q = Float64x4`: h = 1/12 (discretization error e^{−2π²/h} ≈ 1e-103), s ∈ [−190, 200], cut = 170.
+`Q = WideFloat{D}` (default `Wide256`) or `BigFloat` with b bits (`precision(BigFloat)` at construction): h = 2π²/(b ln 2 + 100), cut = b ln 2 + 20,
 s ∈ ±(b ln 2 + 35) (truncation below 2^{−b} e^{−20}). The margin 100 in h covers the prefactor of the discretization error
 (about 2^{m−1} h^{−(m−1)} for a pole of order m). The discretization error is estimated per kernel and the step refined if
 needed (`kernels` halves it; the assembly prefetch refines by quarter octaves). `cut` drops nodes below e^{−cut} of the peak;
@@ -74,13 +78,14 @@ struct KernelQuadrature{Q} <: KernelEngine
     ncapped::Threads.Atomic{Int}    # kernels accepted at maxlevel with the estimate above threshold (quadrature floor, diagnostic)
     capexcess::Threads.Atomic{Float64}   # largest excess in digits (log10) among those
 end
-function KernelQuadrature(::Type{Q}=Float64x4; h=nothing, slo=nothing, shi=nothing, cut=nothing, maxlevel::Int=6) where {Q}
-    lne = Q === BigFloat ? precision(BigFloat) * log(2) : -log(Float64(eps(Q)))   # −ln eps
+function KernelQuadrature(::Type{Q}=Wide256; h=nothing, slo=nothing, shi=nothing, cut=nothing, maxlevel::Int=6) where {Q}
+    lne = _workbits(Q) * log(2)      # −ln eps
     L = lne + 20
-    hx = h === nothing ? (Q === BigFloat ? 2π^2 / (lne + 100) : Q === Float64x4 ? 1 / 12 : 1 / 16) : Float64(h)
-    cx = cut === nothing ? (Q === BigFloat ? L : Q === Float64x4 ? 170.0 : 300.0) : Float64(cut)
-    lo = slo === nothing ? (Q === BigFloat ? -(L + 15) : -190.0) : Float64(slo)
-    hi = shi === nothing ? (Q === BigFloat ? L + 15 : 200.0) : Float64(shi)
+    free = Q <: Union{BigFloat,WideFloat}
+    hx = h === nothing ? (free ? 2π^2 / (lne + 100) : Q === Float64x4 ? 1 / 12 : 1 / 16) : Float64(h)
+    cx = cut === nothing ? (free ? L : Q === Float64x4 ? 170.0 : 300.0) : Float64(cut)
+    lo = slo === nothing ? (free ? -(L + 15) : -190.0) : Float64(slo)
+    hi = shi === nothing ? (free ? L + 15 : 200.0) : Float64(shi)
     KernelQuadrature{Q}(hx, lo, hi, cx, L, -lne - log(10), maxlevel, Dict{Tuple{Float64,Float64,Float64,Float64,Float64,Int},Any}(),
                         Dict{Tuple{Float64,Float64,Float64,Float64,Float64,Int},Threads.Event}(), ReentrantLock(),
                         Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Float64}(0.0))
@@ -89,22 +94,21 @@ describe(io::IO, e::KernelQuadrature{Q}) where {Q} =
     @printf(io, "kernel=quadrature Q=%s h=%.6g s=[%.1f,%.1f] cut=%.1f tol=e^%.0f maxlevel=%d\n",
             Q, e.h, e.slo, e.shi, e.cut, e.logtol, e.maxlevel)
 
-struct _KQTable{Q,V<:WideVector}
+struct _KQTable{V<:WideVector}
     h::Float64      # step (s_i = slo + (i−1)h exactly)
-    s::V; lnu::V; lnv::V; lnw::V             # lnu, lnv, lnw are empty for BigFloat
-    s64::Vector{Float64}; lnu64::Vector{Float64}; lnv64::Vector{Float64}; lnw64::Vector{Float64}
-    # BigFloat only: t and 1/(ρu+c_u t), 1/(ρv+t), 1/(ρw+c_w t) (the integrand is built from products of powers)
-    t::V; iu::V; iv::V; iw::V
+    s::V; t::V; iu::V; iv::V; iw::V          # s, t = eˢ, 1/(ρu+c_u t), 1/(ρv+t), 1/(ρw+c_w t)
+    s64::Vector{Float64}; lnu64::Vector{Float64}; lnv64::Vector{Float64}; lnw64::Vector{Float64}      # s and −ln of iu, iv, iw
 end
 _kq_vector(::Type{BigFloat}) = WideVector{cld(precision(BigFloat) + 45, 52) + 1}       # the size follows the precision at run time
 _kq_vector(::Type{Float64}) = WideVector{3}
+_kq_vector(::Type{WideFloat{D}}) where {D} = WideVector{D + 1}
 _kq_vector(::Type{MultiFloat{Float64,N}}) where {N} = WideVector{N + 2}
-_kq_tabletype(::Type{Q}) where {Q} = Q === BigFloat ? _KQTable{Q} : _KQTable{Q,_kq_vector(Q)}
+_kq_tabletype(::Type{Q}) where {Q} = Q === BigFloat ? _KQTable : _KQTable{_kq_vector(Q)}
 
-"A value of the extended type as a WideFloat (exact), and back."
+"A value of the working type as a WideFloat, and back."
 _towide(::Type{W}, x::MultiFloat) where {W<:WideFloat} = sum(W, x._limbs)
 _towide(::Type{W}, x::Real) where {W<:WideFloat} = W(x)
-_fromwide(::Type{Float64}, a::WideFloat) = Float64(a)
+_fromwide(::Type{T}, a::WideFloat) where {T} = T(a)
 function _fromwide(::Type{Q}, a::WideFloat) where {N,Q<:MultiFloat{Float64,N}}
     q = zero(Q)
     for _ in 1:N; x = Float64(a); q += x; a -= x; end
@@ -141,27 +145,21 @@ end
 # node values are built by all threads
 _kq_build(e::KernelQuadrature{Q}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q=one(Q)) where {Q} = _kq_build(e, _kq_vector(Q), ρu, ρv, ρw, cw, h, cu)
 function _kq_build(e::KernelQuadrature{Q}, ::Type{V}, ρu::Q, ρv::Q, ρw::Q, cw::Q, h::Float64, cu::Q) where {Q,V}
-    W = eltype(V); pow = Q === BigFloat
+    W = eltype(V)
     n = 8cld(round(Int, (e.shi - e.slo) / h) + 1, 8)        # whole groups of eight, so that every number in the tables is a node
-    s = V(undef, n)
-    lnu, lnv, lnw = (V(undef, pow ? 0 : n) for _ in 1:3); t, iu, iv, iw = (V(undef, pow ? n : 0) for _ in 1:4)
-    s64, lnu64, lnv64, lnw64 = (Vector{Float64}(undef, n) for _ in 1:4)
+    s, t, iu, iv, iw = (V(undef, n) for _ in 1:5); s64, lnu64, lnv64, lnw64 = (Vector{Float64}(undef, n) for _ in 1:4)
     pu, pv, pw, ku, kw = map(x -> WideVec(_towide(W, x)), (ρu, ρv, ρw, cu, cw))
     @sync for c in Iterators.partition(1:groups(s), cld(groups(s), 4Threads.nthreads()))
         Threads.@spawn for g in c
-            r = 8(g-1)+1:8g
-            for i in r; s[i] = W(e.slo) + (i - 1) * W(h); s64[i] = s[i]; end
-            x = exp(loadgroup(s, g)); u, v, w = pu + ku * x, pv + x, pw + kw * x
-            if pow
-                storegroup!(t, x, g); storegroup!(iu, inv(u), g); storegroup!(iv, inv(v), g); storegroup!(iw, inv(w), g)
-                for i in r; lnu64[i] = _ln64(ρu, cu, s64[i]); lnv64[i] = _ln64(ρv, 1, s64[i]); lnw64[i] = _ln64(ρw, cw, s64[i]); end
-            else
-                storegroup!(lnu, log(u), g); storegroup!(lnv, log(v), g); storegroup!(lnw, log(w), g)
-                for i in r; lnu64[i] = lnu[i]; lnv64[i] = lnv[i]; lnw64[i] = lnw[i]; end
+            for i in 8(g-1)+1:8g
+                s[i] = W(e.slo) + (i - 1) * W(h); s64[i] = s[i]
+                lnu64[i] = _ln64(ρu, cu, s64[i]); lnv64[i] = _ln64(ρv, 1, s64[i]); lnw64[i] = _ln64(ρw, cw, s64[i])
             end
+            x = exp(loadgroup(s, g)); storegroup!(t, x, g)
+            storegroup!(iu, inv(pu + ku * x), g); storegroup!(iv, inv(pv + x), g); storegroup!(iw, inv(pw + kw * x), g)
         end
     end
-    _KQTable{Q,V}(h, s, lnu, lnv, lnw, s64, lnu64, lnv64, lnw64, t, iu, iv, iw)
+    _KQTable{V}(h, s, t, iu, iv, iw, s64, lnu64, lnv64, lnw64)
 end
 _ln64(ρ, c, s::Float64) = _ln64(Float64(ρ), Float64(c), s)                  # ln(ρ + c eˢ), also where eˢ is outside the range of Float64
 _ln64(ρ::Float64, c::Float64, s::Float64) = s > 0 ? s + log(c + ρ * exp(-s)) : ρ > 0 ? log(ρ + c * exp(s)) : s + log(c)
@@ -199,54 +197,65 @@ function _kq_range(tb::_KQTable, k1::Int, Nu::Int, Nv::Int, Nw::Int, cut::Float6
     (Emax, lo, hi, imax)
 end
 
-# f (group g of the integrand) with the nodes outside lo:hi set to zero
-@inline function _kq_mask(f::WideVec, g::Int, lo::Int, hi::Int)
-    i0 = 8(g - 1)
-    lo <= i0 + 1 && i0 + 8 <= hi ? f : ifelse(ntuple(l -> lo <= i0 + l <= hi, Val(8)), f, zero(f))
-end
-# eight nodes at a time; node i is number l of group g with i = 8(g − 1) + l, so the even nodes are l = 2, 4, 6, 8
-function _kq_sum(tb::_KQTable{Q,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {Q,D}
-    W = WideFloat{D}; z = WideVec(zero(W)); a0 = a1 = a2 = z
-    k, nu, nv, nw, em = WideVec(W(k1)), WideVec(W(Nu)), WideVec(W(Nv)), WideVec(W(Nw)), WideVec(W(Emax))
-    for g in cld(lo, 8):cld(hi, 8)
-        s = loadgroup(tb.s, g)
-        f = exp(k * s - nu * loadgroup(tb.lnu, g) - nv * loadgroup(tb.lnv, g) - nw * loadgroup(tb.lnw, g) - em)
-        f = _kq_mask(f, g, lo, hi); fs = f * s
-        a0 += f; a1 += fs; a2 += fs * s
-    end
-    ev = (a0[2] + a0[4]) + (a0[6] + a0[8])
-    (_fromwide(Q, sum(a0)), _fromwide(Q, sum(a1)), _fromwide(Q, sum(a2)), _fromwide(Q, ev))
-end
-
-# BigFloat builds the integrand as products of powers f = [t^{κ+1} (ρu+c_u t)^{−Nu}] · [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}]. In the
+# The integrand is a product of powers f = [t^{κ+1} (ρu+c_u t)^{−Nu}] · [(ρv+t)^{−Nv} (ρw+c_w t)^{−Nw}]. In the
 # batched computation per table (`_kernels_batch!`) each bracket becomes a table, so one product per node remains (the
 # one-at-a-time `_kq_sum` does the same operations in the same order).
 @inline _kq_pair(x::WideVector, k::Int, y::WideVector, n::Int, g::Int) = loadgroup(x, g)^k * loadgroup(y, g)^n
 
-"""
-(Σ f, Σ s f, Σ s² f, Σ f over even nodes) over the nodes lo:hi, where `f(g)` gives group g of the integrand and jc is the peak node.
-Nodes are equally spaced in s (s_j = s_c + mh, m = j − jc), so the sums follow from Σ f, Σ m f, Σ m² f. These are built by
-cumulative sums without multiplications: with r = g₂ − g + 1 counting groups from the last one, C = Σ f, E = Σ r f,
-G = Σ r(r+1)/2 f for each of the eight, and m = b − 8r with b = 8g₂ + l − jc. The cancellation in Σ m f, Σ m² f costs about
-2 log₂(number of nodes) bits, covered by the extra bits of the `WideFloat`.
-"""
-function _kq_moments(f::F, tb::_KQTable{BigFloat,WideVector{D}}, lo::Int, hi::Int, jc::Int) where {F,D}
-    W = WideFloat{D}; C = E = G = WideVec(zero(W)); g2 = cld(hi, 8)
-    for g in cld(lo, 8):g2
-        C += _kq_mask(f(g), g, lo, hi); E += C; G += E
-    end
-    s0 = s1 = s2 = ev = zero(W)
-    for l in 1:8
-        b = 8g2 + l - jc; c, x, y = C[l], E[l], G[l]
-        s0 += c; s1 += b * c - 8x; s2 += b^2 * c - 16b * x + 64 * (2y - x)
-        iseven(l) && (ev += c)
-    end
-    sc = tb.s[jc]; h = W(tb.h); s1 *= h
-    map(BigFloat, (s0, sc * s0 + s1, sc * (sc * s0 + 2s1) + h * h * s2, ev))
+# Sums of one kernel over its groups of eight nodes, as integers: digit vectors with the common exponent `top`, exact except that the
+# products are cut below the lowest digit. Node m counts from the end of the groups added so far.
+struct _KQSums{L}
+    top::Int
+    s0::NTuple{L,Int64}; s1::NTuple{L,Int64}; s2::NTuple{L,Int64}; ev::NTuple{L,Int64}     # Σ f, Σ m f, Σ m² f, Σ f over the even nodes
 end
-_kq_sum(tb::_KQTable{BigFloat,WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {D} =
-    _kq_moments(g -> _kq_pair(tb.t, k1, tb.iu, Nu, g) * _kq_pair(tb.iv, Nv, tb.iw, Nw, g), tb, lo, hi, jc)
-_kq_scale(::KernelQuadrature{Q}, Emax::Float64) where {Q} = Q === BigFloat ? 0.0 : Emax        # the sums carry the factor e^{−scale}
+# Integrands are below e^{Emax} (1 + tiny); a product can have two leading zero digits.
+_kq_sums(::Type{WideFloat{D}}, Emax::Float64) where {D} = (z = ntuple(_ -> 0, Val(D + 2)); _KQSums(floor(Int, Emax / (52 * log(2)) + 1e-6) + 2, z, z, z, z))
+
+const _KQ_BLOCK = 16           # groups added without carries: Σ r(r+1)/2 = 816 for r = 1:16, times 2^52
+"""
+`a` with the groups g1:g2 (at most `_KQ_BLOCK` of them, following those added before) of the integrand x(g)·y(g) added.
+
+Without multiplications: with r = g₂ − g + 1 counting groups from the last one, C = Σ f, E = Σ r f, G = Σ r(r+1)/2 f for each of the
+eight, and node l of a group is m = l − 8r from the end.
+"""
+@inline function _kq_add(a::_KQSums{L}, x::F1, y::F2, g1::Int, g2::Int) where {L,F1,F2}
+    C = E = G = ntuple(_ -> Vec{8,UInt64}(0), Val(L - 1))
+    for g in g1:g2
+        C = _addv(C, mulfixed(x(g), y(g), a.top)); E = _addv(E, C); G = _addv(G, E)
+    end
+    c, e, g = carryfixed(C), carryfixed(E), carryfixed(G); n = 8 * (g2 - g1 + 1)
+    w = Vec(ntuple(identity, Val(8))); even = Vec(ntuple(l -> iseven(l) ? 1 : 0, Val(8)))
+    c0 = ntuple(k -> (@inline; sum(c[k])), Val(L)); ce = ntuple(k -> (@inline; sum(c[k] * even)), Val(L))
+    c1 = ntuple(k -> (@inline; sum(c[k] * w - (e[k] << 3))), Val(L))
+    c2 = ntuple(k -> (@inline; sum(c[k] * (w * w) - ((e[k] * w) << 4) + (((g[k] << 1) - e[k]) << 6))), Val(L))
+    V = Val(L)
+    _KQSums{L}(a.top, _carry(k -> (@inline; a.s0[k] + c0[k]), V), _carry(k -> (@inline; a.s1[k] - n * Int128(a.s0[k]) + c1[k]), V),
+               _carry(k -> (@inline; a.s2[k] - 2n * Int128(a.s1[k]) + n^2 * Int128(a.s0[k]) + c2[k]), V), _carry(k -> (@inline; a.ev[k] + ce[k]), V))
+end
+@inline _addv(x::NTuple{L}, y::NTuple{L}) where {L} = ntuple(k -> (@inline; x[k] + y[k]), Val(L))
+# The digits f(k)
+@inline _carry(f::F, v::Val) where {F} = carryfixed(ntuple(k -> (@inline; Int128(f(k))), v))
+
+"""
+(Σ f, Σ s f, Σ s² f, Σ f over even nodes) from the sums `a` over groups up to g2; jc is the peak node. Nodes are equally spaced in s
+(s_j = s_c + mh, m = j − jc). Node i is number l of group g with i = 8(g − 1) + l.
+"""
+function _kq_finish(tb::_KQTable{WideVector{D}}, a::_KQSums{L}, g2::Int, jc::Int) where {D,L}
+    n = Int128(8g2 - jc); W = WideFloat{D}; v = Val(L)
+    s0, ev = fromfixed(W, a.s0, a.top + 1), fromfixed(W, a.ev, a.top + 1)
+    s1 = fromfixed(W, _carry(k -> (@inline; a.s1[k] + n * a.s0[k]), v), a.top + 1)
+    s2 = fromfixed(W, _carry(k -> (@inline; a.s2[k] + 2n * a.s1[k] + n^2 * a.s0[k]), v), a.top + 1)
+    sc = tb.s[jc]; h = W(tb.h); s1 *= h
+    (s0, sc * s0 + s1, sc * (sc * s0 + 2s1) + h * h * s2, ev)
+end
+# The sums over the groups of eight that contain the nodes lo:hi (the integers do not depend on how the groups are divided into blocks)
+function _kq_sum(tb::_KQTable{WideVector{D}}, k1::Int, Nu::Int, Nv::Int, Nw::Int, Emax::Float64, lo::Int, hi::Int, jc::Int) where {D}
+    a = _kq_sums(WideFloat{D}, Emax); g2 = cld(hi, 8)
+    for g in cld(lo, 8):_KQ_BLOCK:g2
+        a = _kq_add(a, g -> _kq_pair(tb.t, k1, tb.iu, Nu, g), g -> _kq_pair(tb.iv, Nv, tb.iw, Nw, g), g, min(g + _KQ_BLOCK - 1, g2))
+    end
+    _kq_finish(tb, a, g2, jc)
+end
 
 """
     kernels(engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, cw, cu=1) -> (K₀, K₁, K₂)
@@ -262,8 +271,7 @@ function kernels(e::KernelQuadrature{Q}, ::Type{T}, κ::Int, Nu::Int, Nv::Int, N
     k1 = κ + 1
     for level in 0:4:4e.maxlevel                  # halve the step each time
         tb = _kq_table(e, ρu, ρv, ρw, cw, level, cu)
-        Emax, lo, hi, jc = _kq_range(tb, k1, Nu, Nv, Nw, e.cut)
-        r = _kq_accept(e, T, level, Nu, Nv, Nw, _kq_scale(e, Emax), _kq_sum(tb, k1, Nu, Nv, Nw, Emax, lo, hi, jc)...)
+        r = _kq_accept(e, T, level, Nu, Nv, Nw, _kq_sum(tb, k1, Nu, Nv, Nw, _kq_range(tb, k1, Nu, Nv, Nw, e.cut)...)...)
         r === nothing || return r
     end
 end
@@ -272,7 +280,7 @@ end
 _kq_h(e::KernelQuadrature, q::Int) = e.h / 2^(q / 4)
 
 "Estimate ln ε(h) of the discretization error (see `kernels`)."
-_kq_logerr(e::KernelQuadrature, q, m, a0, ev) = log(Float64(abs(a0 - 2ev) / a0)) - π^2 / _kq_h(e, q) + (m - 1) * log(2)
+_kq_logerr(e::KernelQuadrature, q, m, a0, ev) = log(Float64(abs((a0 - 2ev) / a0))) - π^2 / _kq_h(e, q) + (m - 1) * log(2)
 
 # expected acceptance level for a kernel with ln ε = le at level q: ε(h') = ε(h) e^{2π²/h − 2π²/h'} (h/h')^{m−1} (prefactor ∝ h^{−(m−1)})
 function _kq_nextlevel(e::KernelQuadrature, q, m, le)
@@ -285,7 +293,7 @@ function _kq_nextlevel(e::KernelQuadrature, q, m, le)
 end
 
 # (K₀, K₁, K₂) if the sum at step level `level` (quarter octaves) is accepted, nothing if the step must be refined
-function _kq_accept(e::KernelQuadrature{Q}, ::Type{T}, level, Nu, Nv, Nw, Emax, a0, a1, a2, ev) where {Q,T}
+function _kq_accept(e::KernelQuadrature, ::Type{T}, level, Nu, Nv, Nw, a0, a1, a2, ev) where {T}
     h = _kq_h(e, level)
     le = _kq_logerr(e, level, Nu + Nv + Nw, a0, ev)
     if le <= e.logtol || level >= 4e.maxlevel
@@ -294,31 +302,30 @@ function _kq_accept(e::KernelQuadrature{Q}, ::Type{T}, level, Nu, Nv, Nw, Emax, 
             Threads.atomic_add!(e.ncapped, 1)
             Threads.atomic_max!(e.capexcess, isfinite(le) ? (le - e.logtol) / log(10) : Inf)
         end
-        sc = Q(h) * exp(Q(Emax))
-        return (T(a0 * sc), T(a1 * sc), T(a2 * sc))
+        return (_fromwide(T, a0 * h), _fromwide(T, a1 * h), _fromwide(T, a2 * h))
     end
     nothing
 end
 
-# BigFloat kernels of one table (ρu, ρv, ρw, c_w) together: tables of the node powers t^k, (ρ+t)^{−N}, and of the pairs
+# Kernels of one table (ρu, ρv, ρw, c_w) together: tables of the node powers t^k, (ρ+t)^{−N}, and of the pairs
 # [t^{κ+1}(ρu+c_u t)^{−Nu}] and [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}] over the nodes of the kernels that use them (one product per
 # node). The result is bit-identical to `kernels`. Kernels not accepted at step h (needing finer tables) are returned with
 # their expected level for a redo. `work` keeps the memory of the tables for the next batch.
-function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, items, cw::T, ntasks::Int, q::Int=0, cu::T=one(T), work::Ref{Any}=Ref{Any}(nothing)) where {T}
+function _kernels_batch!(st, e::KernelQuadrature, items, cw::T, ntasks::Int, q::Int=0, cu::T=one(T), work::Ref{Any}=Ref{Any}(nothing)) where {T}
     _, (_, _, _, _, ρu, ρv, ρw) = items[1]
     _kernels_batch!(st, e, _kq_table(e, ρu, ρv, ρw, cw, q, cu), items, T, ntasks, q, work)
 end
-function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, tb::_KQTable{BigFloat,V}, items, ::Type{T}, ntasks::Int, q::Int, work::Ref{Any}) where {V,T}
-    rng = Vector{NTuple{3,Int}}(undef, length(items))      # per kernel (lo, hi, peak)
+function _kernels_batch!(st, e::KernelQuadrature, tb::_KQTable{V}, items, ::Type{T}, ntasks::Int, q::Int, work::Ref{Any}) where {V,T}
+    rng = Vector{Tuple{Float64,Int,Int,Int}}(undef, length(items))      # per kernel (Emax, lo, hi, peak)
     Threads.@threads for i in eachindex(items)
         κ, Nu, Nv, Nw = items[i][2]
-        rng[i] = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)[2:4]
+        rng[i] = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)
     end
     # The groups needed of every pair (side 1: t, 1/u; side 2: 1/v, 1/w) and of every power (base 1 to 4), then their tables
     need = Dict{NTuple{3,Int},UnitRange{Int}}(); needp = Dict{NTuple{2,Int},UnitRange{Int}}()
     widen!(d, k, r) = (o = get(d, k, r); d[k] = min(first(o), first(r)):max(last(o), last(r)))
     for (i, it) in enumerate(items)
-        κ, Nu, Nv, Nw = it[2]; r = cld(rng[i][1], 8):cld(rng[i][2], 8)
+        κ, Nu, Nv, Nw = it[2]; r = cld(rng[i][2], 8):cld(rng[i][3], 8)
         widen!(need, (1, κ + 1, Nu), r); widen!(need, (2, Nv, Nw), r)
     end
     for ((side, a, b), r) in need; widen!(needp, (2side - 1, a), r); widen!(needp, (2side, b), r); end
@@ -330,25 +337,37 @@ function _kernels_batch!(st, e::KernelQuadrature{BigFloat}, tb::_KQTable{BigFloa
     bases = (tb.t, tb.iu, tb.iv, tb.iw)
     _kq_fill!(((s, k), g) -> loadgroup(bases[s], g)^k, buf, op, needp, ntasks)
     _kq_fill!(((side, a, b), g) -> loadgroup(buf, op[(2side - 1, a)] + g) * loadgroup(buf, op[(2side, b)] + g), buf, o, need, ntasks)
-    # kernels: hand out in an order that keeps kernels sharing a pair together (the result does not depend on the order)
-    order = sortperm(eachindex(items); by=i -> items[i][2][1:4])
+    # Kernels: tiles of kernels that share pairs, each summed block after block of nodes, so that the pairs stay in the cache (the
+    # result does not depend on the order)
+    ia, ib = (_kq_positions(k for k in keys(need) if k[1] == side) for side in 1:2)
+    tile(i) = (κ = items[i][2][1]; (ia[(1, κ + 1, items[i][2][2])], ib[(2, items[i][2][3], items[i][2][4])]))
+    order = sort!([((x - 1) ÷ _KQ_TILE, (y - 1) ÷ _KQ_TILE, x, y, i) for i in eachindex(items) for (x, y) in (tile(i),)])
+    ends = [i for i in eachindex(order) if i == lastindex(order) || order[i][1:2] != order[i+1][1:2]]
     next = Threads.Atomic{Int}(1)
     retry = [Tuple{eltype(items),Int}[] for _ in 1:ntasks]
     @sync for t in 1:ntasks
-        Threads.@spawn while (ii = Threads.atomic_add!(next, 1)) <= length(items)
-            i = order[ii]; key, (κ, Nu, Nv, Nw, _, _, _) = items[i]
-            x, y = o[(1, κ + 1, Nu)], o[(2, Nv, Nw)]
-            sums = _kq_moments(g -> loadgroup(buf, x + g) * loadgroup(buf, y + g), tb, rng[i]...)
-            r = _kq_accept(e, T, q, Nu, Nv, Nw, 0.0, sums...)
-            if r === nothing
-                m = Nu + Nv + Nw
-                push!(retry[t], (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, sums[1], sums[4]))))
-            else
-                _store_put!(st, key, r)
-            end
+        Threads.@spawn while (ii = Threads.atomic_add!(next, 1)) <= length(ends)
+            _kq_tile!(st, retry[t], e, tb, buf, o, items, rng, @view(order[(ii == 1 ? 1 : ends[ii-1] + 1):ends[ii]]), T, q)
         end
     end
     reduce(vcat, retry)
+end
+const _KQ_TILE = 32
+# pairs in an order in which neighbours are needed on nearly the same nodes and in the same kernels
+_kq_positions(ks) = Dict(k => i for (i, k) in enumerate(sort!(collect(ks); by=k -> k[1] == 1 ? (k[3] - k[2], k[2]) : (k[2] + k[3], k[2]))))
+function _kq_tile!(st, retry, e, tb::_KQTable{WideVector{D}}, buf::WideVector{D}, o, items, rng, order, ::Type{T}, q::Int) where {D,T}
+    ks = [(i, o[(1, items[i][2][1] + 1, items[i][2][2])], o[(2, items[i][2][3], items[i][2][4])], cld(rng[i][2], 8), cld(rng[i][3], 8)) for (_, _, _, _, i) in order]
+    a = [_kq_sums(WideFloat{D}, rng[k[1]][1]) for k in ks]
+    for b in minimum(k -> k[4], ks):_KQ_BLOCK:maximum(k -> k[5], ks), (j, (_, x, y, g1, g2)) in enumerate(ks)
+        r1, r2 = max(b, g1), min(b + _KQ_BLOCK - 1, g2)
+        r1 <= r2 && (a[j] = _kq_add(a[j], g -> (@inline; loadgroup(buf, x + g)), g -> (@inline; loadgroup(buf, y + g)), r1, r2))
+    end
+    for (j, (i, _, _, _, g2)) in enumerate(ks)
+        key, (_, Nu, Nv, Nw, _, _, _) = items[i]; m = Nu + Nv + Nw
+        sums = _kq_finish(tb, a[j], g2, rng[i][4])
+        r = _kq_accept(e, T, q, Nu, Nv, Nw, sums...)
+        r === nothing ? push!(retry, (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, sums[1], sums[4])))) : _store_put!(st, key, r)
+    end
 end
 function _kq_offsets(need::Dict{K,UnitRange{Int}}, o::Int) where {K}
     d = Dict{K,Int}()
@@ -371,9 +390,7 @@ end
 # =============================================================================
 """
 Memo shared across tasks (kernels and element integrals). Values depend only on the key, so any task computes the same bits.
-Sharded by hash with a lock per shard. When the total exceeds `cap`, all shards are emptied (bounded memory), except while
-`hold` is set (during kernel prefetch: dropping prefetched kernels before the elements would make every task recompute them).
-The excess is emptied by `_trim!` before the next dry run.
+Sharded by hash with a lock per shard. When the total exceeds `cap`, all shards are emptied (bounded memory).
 """
 struct SharedStore{K,V}
     shards::Vector{Dict{K,V}}
@@ -382,13 +399,12 @@ struct SharedStore{K,V}
     count::Threads.Atomic{Int}
     cap::Int
     waited_ns::Threads.Atomic{Int}    # total time spent waiting for other tasks (diagnostic)
-    hold::Threads.Atomic{Bool}        # while true, do not empty beyond cap
-    excl::ReentrantLock               # held by one element computation at a time (it reads the store without locks after the prefetch)
+    excl::ReentrantLock               # kernel store: held by one element computation at a time
 end
 SharedStore{K,V}(; nshards::Int=256, cap::Int=20_000_000) where {K,V} =
     SharedStore{K,V}([Dict{K,V}() for _ in 1:nshards], [Dict{K,Threads.Event}() for _ in 1:nshards],
                      [Threads.SpinLock() for _ in 1:nshards], Threads.Atomic{Int}(0), cap, Threads.Atomic{Int}(0),
-                     Threads.Atomic{Bool}(false), ReentrantLock())
+                     ReentrantLock())
 const KernelStore{T} = SharedStore{NTuple{7,Int},NTuple{3,T}}
 const ElementStore{T} = SharedStore{NTuple{8,Int},T}
 
@@ -416,7 +432,7 @@ function _clear!(st::SharedStore)
     st
 end
 function _store_put!(st::SharedStore{K,V}, key, v::V) where {K,V}
-    st.hold[] || _trim!(st)
+    _trim!(st)
     i = Int(hash(key) % length(st.shards)) + 1
     lock(st.locks[i])
     haskey(st.shards[i], key) || (st.shards[i][key] = v; Threads.atomic_add!(st.count, 1))
@@ -452,6 +468,47 @@ function _store_get!(f, st::SharedStore{K,V}, key) where {K,V}
     r
 end
 
+# Kernels of the assembly. The power parts (κ, Nu, Nv, Nw) of the kernels are numbered once and are the same for all exponent sets, so
+# that an element is a sum over a list of numbers, made once per (κ, A, B, C, m). The values of eight exponent sets lie side by side:
+# the same element of all eight is one sum of `WideVec`s.
+struct KernelTables{T,V<:WideVector}
+    number::Dict{NTuple{4,Int},Int32}
+    powers::Vector{NTuple{4,Int}}                        # by number
+    lists::Dict{NTuple{5,Int},Vector{Int32}}             # (κ, A, B, C, m) → numbers of the kernels of the monomials, in their order
+    place::Dict{NTuple{3,Int},Int}                       # (ρu, ρv, ρw) as Float64 bits → place: lane l of block b is 8(b − 1) + l
+    ρ::Vector{NTuple{3,T}}                               # by place
+    has::Vector{Vector{Bool}}                            # by place and number
+    val::Vector{NTuple{3,V}}                             # by block: K₀, K₁, K₂ with group n for number n
+end
+KernelTables{T}() where {T} = KernelTables{T,_kq_vector(T)}(Dict{NTuple{4,Int},Int32}(), NTuple{4,Int}[], Dict{NTuple{5,Int},Vector{Int32}}(),
+                                                          Dict{NTuple{3,Int},Int}(), NTuple{3,T}[], Vector{Bool}[], NTuple{3,_kq_vector(T)}[])
+_clear!(t::KernelTables) = (foreach(d -> (empty!(d); sizehint!(d, 0)), (t.number, t.lists, t.place)); foreach(empty!, (t.powers, t.ρ, t.has, t.val)); t)
+_trim!(t::KernelTables, cap::Int) = (length(t.powers) * length(t.place) > cap && _clear!(t); t)
+function _store_put!(t::KernelTables{T,V}, key::NTuple{7,Int}, v::NTuple{3,T}) where {T,V}
+    p = t.place[key[5:7]]; n = Int(t.number[key[1:4]])
+    b, l = (p - 1) >> 3 + 1, (p - 1) & 7 + 1
+    for j in 1:3; t.val[b][j][8(n-1)+l] = _towide(eltype(V), v[j]); end
+    t.has[p][n] = true
+    v
+end
+"Places for the exponent sets with the given ρ, and room for the kernels numbered so far."
+function _make_room!(t::KernelTables{T,V}, sets) where {T,V}
+    for (rk, ρ) in sets
+        get!(t.place, rk) do
+            push!(t.ρ, ρ); push!(t.has, Bool[]); length(t.ρ)
+        end
+    end
+    n = length(t.powers)
+    for h in t.has; m = length(h); resize!(h, n); h[m+1:end] .= false; end
+    while 8length(t.val) < length(t.ρ); push!(t.val, ntuple(_ -> V(undef, 0), 3)); end
+    Threads.@threads for b in eachindex(t.val)
+        groups(t.val[b][1]) < n || continue
+        t.val[b] = map(t.val[b]) do x
+            y = V(undef, 8max(n, 3groups(x) ÷ 2)); for g in 1:groups(x); storegroup!(y, loadgroup(x, g), g); end; y
+        end
+    end
+end
+
 "(x, y) grid for a ≠ b: Gauss–Legendre nodes on [0,1] (shared by x and y) and φ, ln φ at the nodes."
 struct ABGrid{T}
     n::Int
@@ -470,6 +527,7 @@ What the element integrals need. Each task gets its own `ElementCache`. The log 
 struct IntegralContext{T,E<:KernelEngine}
     engine::E
     store::KernelStore{T}
+    tables::KernelTables{T}   # kernels of the assembly (their digits follow from T, for BigFloat from the precision)
     elems::ElementStore{T}    # element integrals (shared across stages and tasks)
     λ::T
     lnλ::T
@@ -519,7 +577,7 @@ function IntegralContext(::Type{T}, engine::KernelEngine; βσ::Float64=0.0, spl
     end
     fact = [factT(T, n) for n in 0:nmax]
     binom = [k <= n ? T(binomial(BigInt(n), BigInt(k))) : zero(T) for n in 0:nmax, k in 0:nmax]
-    IntegralContext{T,typeof(engine)}(engine, KernelStore{T}(; cap=kernel_cap), ElementStore{T}(; cap=elem_cap), T(λb), T(_big(() -> log(λb))), T(cwb),
+    IntegralContext{T,typeof(engine)}(engine, KernelStore{T}(; cap=kernel_cap), KernelTables{T}(), ElementStore{T}(; cap=elem_cap), T(λb), T(_big(() -> log(λb))), T(cwb),
                                       euler_gamma(T), pi2over6(T), fact, binom,
                                       [gamma_inv(T, R) for R in 1:nmax], [digamma_int(T, R) for R in 1:nmax],
                                       [trigamma_int(T, R) for R in 1:nmax],
@@ -627,25 +685,20 @@ struct ElementCache{T}
     wty::Dict{NTuple{3,Int},Vector{T}}    # split, a≠b: t weights w t^p (1−t)^q
     perim::Dict{NTuple{3,Int},Vector{Tuple{Int,Int,Int,T}}}   # perimetric expansions (per A,B,C)
     mono::Dict{NTuple{4,Int},Vector{Tuple{Int,Int,Int,T}}}    # σ path: perimetric expansion × σ̃^m as monomials (per A,B,C,m)
-    ipow::Dict{NTuple{3,Int},NTuple{3,Vector{T}}}             # σ path: powers of 1/ρu, 1/ρv, 1/ρw (per exponent set)
     cap::Int
-    kfrozen::Bool    # the shared kernel memory is read only (prefetch done, no writers): read without locks, no local copies
-    rbuf::Vector{Tuple{UInt,NTuple{7,Int}}}   # dry run: recorded kernel keys (with hashes), moved to the shared set when full
-    rρ::Dict{NTuple{3,Int},NTuple{3,T}}      # dry run: ρ of exponent sets whose Float64 sums are inexact (first seen)
     # split, a = b, c = 0 (s,t,u) path (_element_split_stu): sums with cancellation in BigFloat at working precision + 64 bits
     stuS::Dict{NTuple{5,Int},T}              # S_i(A,B,C,R) = Σ_k c_k/(k+1) Ω(C+k+1, R, i) (rounded to the working precision)
     stuc::Dict{NTuple{2,Int},Vector{BigFloat}}   # c_k/(k+1) (even k, per A,B, high precision)
     stuΩ::Dict{NTuple{3,Int},BigFloat}       # Ω(m,R,i) = ∫₀¹ y^m φ^{−R} (ln φ)^i, φ = 1 + βσ y (high precision)
     stuleg::Dict{Int,NTuple{4,Vector{BigFloat}}}   # high-precision Gauss–Legendre (per bit count): y, w, φ, ln φ
 end
-ElementCache{T}(; cap::Int=5_000_000, kfrozen::Bool=false) where {T} =
+ElementCache{T}(; cap::Int=5_000_000) where {T} =
     ElementCache{T}(Dict{NTuple{8,Int},T}(), Dict{NTuple{7,Int},NTuple{3,T}}(), Dict{NTuple{8,Int},T}(),
                     Dict{NTuple{6,Int},NTuple{3,Vector{T}}}(), Dict{NTuple{3,Int},Tuple{Vector{T},Vector{T},Matrix{T},Matrix{T}}}(),
                     Dict{NTuple{5,Int},Vector{T}}(), Dict{NTuple{9,Int},T}(),
                     Dict{NTuple{4,Int},Matrix{T}}(), Dict{NTuple{3,Int},Vector{T}}(),
                     Dict{NTuple{3,Int},Vector{Tuple{Int,Int,Int,T}}}(),
-                    Dict{NTuple{4,Int},Vector{Tuple{Int,Int,Int,T}}}(), Dict{NTuple{3,Int},NTuple{3,Vector{T}}}(), cap, kfrozen,
-                    Tuple{UInt,NTuple{7,Int}}[], Dict{NTuple{3,Int},NTuple{3,T}}(),
+                    Dict{NTuple{4,Int},Vector{Tuple{Int,Int,Int,T}}}(), cap,
                     Dict{NTuple{5,Int},T}(), Dict{NTuple{2,Int},Vector{BigFloat}}(), Dict{NTuple{3,Int},BigFloat}(),
                     Dict{Int,NTuple{4,Vector{BigFloat}}}())
 
@@ -654,13 +707,6 @@ ElementCache{T}(; cap::Int=5_000_000, kfrozen::Bool=false) where {T} =
 function _kernels_cached!(ec::ElementCache{T}, ctx::IntegralContext{T}, κ, Nu, Nv, Nw,
                           ρu::T, ρv::T, ρw::T, rkey::NTuple{3,Int}) where {T}
     key = (κ, Nu, Nv, Nw, rkey...)
-    if ec.kfrozen          # nobody writes the shared memory, so read without locks (concurrent Dict reads are safe)
-        st = ctx.store
-        v = get(st.shards[Int(hash(key) % length(st.shards)) + 1], key, nothing)
-        v === nothing || return v
-        # not prefetched (e.g. emptied by cap): compute locally without writing to the shared memory
-        return get!(() -> kernels(ctx.engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, ctx.cw, ctx.cu), ec.kern, key)
-    end
     v = get(ec.kern, key, nothing)
     v === nothing || return v
     length(ec.kern) > ec.cap && empty!(ec.kern)
@@ -669,127 +715,107 @@ function _kernels_cached!(ec::ElementCache{T}, ctx::IntegralContext{T}, κ, Nu, 
     v
 end
 
-"""
-Engine that only collects the kernels needed: in a dry run elements record kernel keys and return 0. Used by the assembly
-dry run (`prefetch_kernels!`); the collected kernels are then computed in parallel by the real engine.
-
-Keys are buffered task-locally (`ElementCache.rbuf`) and moved, when not in `ctx.store`, to the shared set `seen` (per-task key
-dictionaries would duplicate almost all kernels in every task). ρ is not stored in the key: when the Float64 sums of exponents
-are exact, ρ = T(Float64 sum) follows from `rkey`; only inexact sets are kept in `rρ`.
-"""
-struct KernelRecorder{T,E<:KernelEngine} <: KernelEngine
-    inner::E
-    store::KernelStore{T}                  # real kernel memory (nobody writes it during the dry run, so it is read without locks)
-    seen::Vector{Set{NTuple{7,Int}}}       # recorded keys not in store (shared by all tasks, a lock per shard)
-    locks::Vector{ReentrantLock}
-end
-
-const _RBUF = 1 << 16
-
-"Whether x + y is exact in Float64 (zero TwoSum error)."
-@inline _exact_sum(x::Float64, y::Float64) = (s = x + y; t = s - x; (x - (s - t)) + (y - t) == 0)
-
-# dry-run elements only record the kernel keys they need, without element arithmetic
-function _element_tilde(ec::ElementCache{T}, ctx::IntegralContext{T,<:KernelRecorder}, A, B, C, D, J,
-                        a::Float64, b::Float64, c::Float64) where {T}
-    J == 0 && D >= 0 && return zero(T)
-    rkey = (_bits(b + c), _bits(a + c), _bits(a + b))
-    _exact_sum(b, c) && _exact_sum(a, c) && _exact_sum(a, b) ||
-        get!(() -> (T(b) + T(c), T(a) + T(c), T(a) + T(b)), ec.rρ, rkey)
-    κ, m = D < 0 ? (-D - 1, 0) : (0, D + 1)
-    for (p, q, r, _) in _monomials!(ec, ctx, A, B, C, m)
-        key = (κ, p + 1, q + 1, r + 1, rkey...)
-        push!(ec.rbuf, (hash(key), key))
+"Numbers of the kernels κ of the monomials of (A, B, C, m)."
+_kernel_list!(t::KernelTables{T}, mono, key::NTuple{5,Int}) where {T} = get!(t.lists, key) do
+    map(mono) do (P, Q, R, _)
+        k = (key[1], P + 1, Q + 1, R + 1)
+        get!(() -> (push!(t.powers, k); Int32(length(t.powers))), t.number, k)
     end
-    length(ec.rbuf) >= _RBUF && _flush_recorded!(ec, ctx.engine)
-    zero(T)
 end
 
-"Move buffered keys, deduplicated and not in store, to the shared set."
-function _flush_recorded!(ec::ElementCache{T}, rec::KernelRecorder{T}) where {T}
-    buf = ec.rbuf
-    sort!(buf); unique!(buf)
-    st = rec.store; nst = length(st.shards); ns = length(rec.seen)
-    i = 1
-    while i <= length(buf)
-        sh = Int(buf[i][1] % ns) + 1
-        j = i
-        lock(rec.locks[sh])
-        while j <= length(buf) && Int(buf[j][1] % ns) + 1 == sh
-            h, key = buf[j]
-            haskey(st.shards[Int(h % nst) + 1], key) || push!(rec.seen[sh], key)
-            j += 1
+"The monomials (κ, A, B, C, m) whose kernels an element needs, or nothing."
+_kernel_monomials(A, B, C, D, Jmax) = D < 0 ? (-D - 1, A, B, C, 0) : Jmax > 0 ? (0, A, B, C, D + 1) : nothing
+
+"""
+    elements_by_sets(f, ctx, tables, sets, ntasks)
+
+Values of many elements: `sets` lists ((a, b, c), [(A, B, C, D, Jmax), …]), and f(i, k, (v₀, v₁, v₂)) receives those of element k of set i
+as `elements_upto!` gives them, from several tasks. The missing kernels are computed first.
+"""
+function elements_by_sets(f::F, ctx::IntegralContext{T}, t::KernelTables{T,V}, sets, ntasks::Int) where {F,T,V}
+    W = eltype(V)
+    _trim!(t, ctx.store.cap)
+    # monomials (shared) with their coefficients, then the numbers of their kernels
+    need = Set{NTuple{5,Int}}(); monos = Set{NTuple{4,Int}}()
+    for (_, shapes) in sets, (A, B, C, D, J) in shapes
+        l = _kernel_monomials(A, B, C, D, J)
+        l === nothing || (push!(need, l); push!(monos, l[2:5]))
+        D >= 0 && push!(monos, (A, B, C, D))
+    end
+    ml = sort!(collect(monos); by=x -> (sum(x), x), rev=true); mv = Vector{_Monomials{T,W}}(undef, length(ml))
+    _parallel(length(ml), ntasks, () -> ElementCache{T}()) do ec, i
+        mv[i] = _Monomials{T,W}(_monomials!(ec, ctx, ml[i]...))
+    end
+    mono = Dict(zip(ml, mv))
+    for l in sort!(collect(need)); _kernel_list!(t, mono[l[2:5]].list, l); end
+    # missing kernels
+    rkeys = [(_bits(b + c), _bits(a + c), _bits(a + b)) for ((a, b, c), _) in sets]
+    _make_room!(t, [rk => _rhos(T, e...) for (rk, (e, _)) in zip(rkeys, sets)])
+    places = [t.place[rk] for rk in rkeys]
+    todo = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(sets))
+    Threads.@threads for i in eachindex(sets)
+        has = t.has[places[i]]; new = falses(length(has))
+        for (A, B, C, D, J) in sets[i][2]
+            l = _kernel_monomials(A, B, C, D, J)
+            l === nothing || for n in t.lists[l]; has[n] || (new[n] = true); end
         end
-        unlock(rec.locks[sh])
-        i = j
+        todo[i] = [((t.powers[n]..., rkeys[i]...), (t.powers[n]..., t.ρ[places[i]]...)) for n in findall(new)]
     end
-    empty!(buf)
+    prefetch_kernels!(ctx, t, unique!(first, sort!(reduce(vcat, todo); by=first)), ntasks)
+    # the sums: the elements (A, B, C, D) of a block of eight sets, with the sets that need them
+    blocks = [Dict{NTuple{4,Int},Vector{NTuple{3,Int}}}() for _ in t.val]; pows = Vector{NTuple{3,Vector{WideVec{digits_of(V)}}}}(undef, length(blocks))
+    used = unique!(sort!([(p - 1) >> 3 + 1 for p in places]))
+    Threads.@threads for b in used
+        top = 0
+        for i in eachindex(sets)
+            (places[i] - 1) >> 3 + 1 == b || continue
+            for (k, (A, B, C, D, J)) in enumerate(sets[i][2])
+                push!(get!(() -> NTuple{3,Int}[], blocks[b], (A, B, C, D)), (i, k, J)); top = max(top, A + B + C + max(D, 0) + 1)
+            end
+        end
+        ρ = ntuple(j -> WideVec{digits_of(V)}(join_lanes(ntuple(l -> (p = 8(b - 1) + l; p <= length(t.ρ) ? _towide(W, t.ρ[p][j]) : one(W)).c, Val(8)))), Val(3))
+        pows[b] = _invpowers(ρ, top)
+    end
+    jobs = sort!([(b, x) for b in used for x in blocks[b]]; by=((_, x),) -> (sum(x[1][1:3]) + abs(x[1][4])), rev=true)
+    _parallel(length(jobs), ntasks, () -> nothing) do _, n
+        b, ((A, B, C, D), users) = jobs[n]; J = maximum(last, users); l = _kernel_monomials(A, B, C, D, J)
+        none = mono[ml[1]]; K = t.val[b]; num = l === nothing ? Int32[] : t.lists[l]
+        v = _element_sums(ctx, WideVec, l === nothing ? none : mono[l[2:5]], D < 0 ? none : mono[(A, B, C, D)], pows[b],
+                          (n, _, _, _) -> (@inline; @inbounds g = num[n]; (loadgroup(K[1], g), loadgroup(K[2], g), loadgroup(K[3], g))), A, B, C, D, J)
+        for (i, k, Ji) in users
+            lane = (places[i] - 1) & 7 + 1
+            f(i, k, _scale_sigma(ctx, D, Ji, map(x -> _fromwide(T, x[lane]), v)))
+        end
+    end
     nothing
 end
+digits_of(::Type{WideVector{D}}) where {D} = D
 
-"Record the kernels needed by element `key` in a dry run (bypassing the element memory; keys one at a time). The kernel keys do not depend on the power J of ln σ̃ (no kernels only for J = 0 and D ≥ 0), so once."
-function _record_element!(ec::ElementCache{T}, rec::IntegralContext{T,<:KernelRecorder}, key::NTuple{8,Int}) where {T}
-    A, B, C, D, J, ab, bb, cb = key
-    _element_tilde(ec, rec, A, B, C, D, J, reinterpret(Float64, ab), reinterpret(Float64, bb), reinterpret(Float64, cb))
+"g(memory(), i) for i in 1:n on ntasks tasks, in order as they become free; `memory()` is made once per task."
+function _parallel(g::G, n::Int, ntasks::Int, memory::M) where {G,M}
+    next = Threads.Atomic{Int}(1)
+    @sync for _ in 1:ntasks
+        Threads.@spawn begin
+            m = memory()
+            while (i = Threads.atomic_add!(next, 1)) <= n; g(m, i); end
+        end
+    end
 end
 
-"A recording-only context with the same constants as `ctx` (empty memory)."
-function _recording_context(ctx::IntegralContext{T,E}; nshards::Int=256) where {T,E}
-    _trim!(ctx.store)     # empty the kernels of previous stages if beyond cap (the dry run then collects all kernels needed against this store)
-    rec = KernelRecorder{T,E}(ctx.engine, ctx.store, [Set{NTuple{7,Int}}() for _ in 1:nshards], [ReentrantLock() for _ in 1:nshards])
-    IntegralContext{T,typeof(rec)}(rec, KernelStore{T}(; cap=ctx.store.cap), ElementStore{T}(; cap=ctx.elems.cap),
-                                   (getfield(ctx, i) for i in 4:nfields(ctx))...)
-end
-
-"Compute in parallel the kernels recorded in the dry-run task memories `ecs` that are not in `ctx.store`."
-function prefetch_kernels!(ctx::IntegralContext{T}, rec::IntegralContext{T,<:KernelRecorder}, ecs::Vector{ElementCache{T}},
-                           ntasks::Int) where {T}
-    prefetch_kernels!(ctx, _kernel_requests(ctx, rec, ecs, ntasks), ntasks)
-end
-
-"""
-List of kernels not in `ctx.store` from the dry-run keys: [(key, (κ, Nu, Nv, Nw, ρu, ρv, ρw))], in key order (deterministic).
-ρ is shared per `rkey` (inexact sets use the first seen in task order).
-"""
-function _kernel_requests(ctx::IntegralContext{T}, rec::IntegralContext{T,<:KernelRecorder}, ecs::Vector{ElementCache{T}},
-                          ntasks::Int) where {T}
-    r = rec.engine
-    Threads.@threads for t in eachindex(ecs)
-        _flush_recorded!(ecs[t], r)
-    end
-    inexact = Dict{NTuple{3,Int},NTuple{3,T}}()
-    for ec in ecs, (k, ρ) in ec.rρ
-        haskey(inexact, k) || (inexact[k] = ρ)
-    end
-    ρof = Dict{NTuple{3,Int},NTuple{3,T}}()
-    for s in r.seen, k in s
-        rk = (k[5], k[6], k[7])
-        haskey(ρof, rk) || (ρof[rk] = get(() -> map(x -> T(reinterpret(Float64, x)), rk), inexact, rk))
-    end
-    out = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(r.seen))
-    Threads.@threads for sh in eachindex(r.seen)
-        out[sh] = [(k, (k[1], k[2], k[3], k[4], ρof[(k[5], k[6], k[7])]...)) for k in r.seen[sh]]
-        empty!(r.seen[sh])
-    end
-    sort!(reduce(vcat, out); by=first)
+"(ρu, ρv, ρw) = (b + c, a + c, a + b)."
+function _rhos(::Type{T}, a::Float64, b::Float64, c::Float64) where {T}
+    ρ = (T(b) + T(c), T(a) + T(c), T(a) + T(b))
+    all(>(0), ρ) || throw(ArgumentError("divergent exponents (a,b,c)=($a,$b,$c)"))
+    ρ
 end
 
 """
-    prefetch_kernels!(ctx, todo, ntasks) -> number of kernels computed
+    prefetch_kernels!(ctx, st, todo, ntasks) -> number of kernels computed
 
-Compute the kernels `todo` (`_kernel_requests`) with `ntasks` tasks into `ctx.store` before the element computation (so no
-task waits for the same kernel). BigFloat quadrature is batched per table.
+Compute the kernels `todo`, a list of (key, (κ, Nu, Nv, Nw, ρu, ρv, ρw)), with `ntasks` tasks into `st`. Quadrature is batched per table.
 """
-function prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) where {T}
-    ctx.store.hold[] = true       # do not empty by cap during prefetch (the store seen by the dry run must survive until the elements)
-    try
-        _prefetch_kernels!(ctx, todo, ntasks)
-    finally
-        ctx.store.hold[] = false
-    end
-end
-function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) where {T}
-    if ctx.engine isa KernelQuadrature{BigFloat}
+function prefetch_kernels!(ctx::IntegralContext{T}, st, todo::Vector, ntasks::Int) where {T}
+    if ctx.engine isa KernelQuadrature
         groups = Dict{NTuple{3,Float64},Vector{eltype(todo)}}()
         for kv in todo
             push!(get!(() -> eltype(todo)[], groups, (Float64(kv[2][5]), Float64(kv[2][6]), Float64(kv[2][7]))), kv)
@@ -808,7 +834,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
             end
             qm = Dict{Int,Int}()
             pending = Dict{Int,Vector{eltype(g)}}()
-            for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, sample, ctx.cw, ntasks, 0, ctx.cu, work)
+            for (kv, q2) in _kernels_batch!(st, ctx.engine, sample, ctx.cw, ntasks, 0, ctx.cu, work)
                 qm[msum(kv)] = max(get(qm, msum(kv), 0), q2)
                 push!(get!(() -> eltype(g)[], pending, q2), kv)
             end
@@ -816,7 +842,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
             while !isempty(pending)
                 q = minimum(keys(pending)); its = pop!(pending, q)
                 sort!(its; by=kv -> kv[2][2] + kv[2][3] + kv[2][4], rev=true)
-                for (kv, q2) in _kernels_batch!(ctx.store, ctx.engine, its, ctx.cw, ntasks, q, ctx.cu, work)
+                for (kv, q2) in _kernels_batch!(st, ctx.engine, its, ctx.cw, ntasks, q, ctx.cu, work)
                     push!(get!(() -> eltype(g)[], pending, q2), kv)
                 end
             end
@@ -830,7 +856,7 @@ function _prefetch_kernels!(ctx::IntegralContext{T}, todo::Vector, ntasks::Int) 
             i = Threads.atomic_add!(next, 1)
             i > length(todo) && break
             key, (κ, Nu, Nv, Nw, ρu, ρv, ρw) = todo[i]
-            _store_get!(() -> kernels(ctx.engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, ctx.cw, ctx.cu), ctx.store, key)
+            _store_put!(st, key, kernels(ctx.engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, ctx.cw, ctx.cu))
         end
     end
     length(todo)
@@ -865,16 +891,7 @@ function element!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, 
     length(ec.elem) > ec.cap && empty!(ec.elem)
     v = _store_get(ctx.elems, key)
     v === nothing || return (ec.elem[key] = v)
-    v = if isone(ctx.λ)
-        _element_tilde(ec, ctx, A, B, C, D, J, a, b, c)
-    else
-        # ⟨σ^D (ln σ)^J⟩ = λ^D Σ_k C(J,k) (ln λ)^{J−k} ⟨σ̃^D (ln σ̃)^k⟩
-        acc = zero(T)
-        for k in 0:J
-            acc += T(binomial(J, k)) * ctx.lnλ^(J - k) * _element_tilde(ec, ctx, A, B, C, D, k, a, b, c)
-        end
-        (D >= 0 ? ctx.λ^D : inv(ctx.λ^(-D))) * acc
-    end
+    v = _scale_sigma(ctx, D, J, _element_tilde(ec, ctx, A, B, C, D, J, a, b, c))[J+1]
     ec.elem[key] = _store_put!(ctx.elems, key, v)
 end
 
@@ -888,21 +905,7 @@ memory (`ec.elem`, `ctx.elems`) is not consulted; all J ≤ Jmax are stored. Not
 function elements_upto!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, C::Int, D::Int, Jmax::Int,
                         a::Float64, b::Float64, c::Float64) where {T}
     ctx.split && throw(ArgumentError("use element_split! in split contexts"))
-    t = _element_tilde_upto(ec, ctx, A, B, C, D, Jmax, a, b, c)
-    v = if isone(ctx.λ)
-        t
-    else
-        sc = D >= 0 ? ctx.λ^D : inv(ctx.λ^(-D))
-        ntuple(3) do J1
-            J = J1 - 1
-            J > Jmax && return zero(T)
-            acc = zero(T)
-            for k in 0:J
-                acc += T(binomial(J, k)) * ctx.lnλ^(J - k) * t[k+1]
-            end
-            sc * acc
-        end
-    end
+    v = _scale_sigma(ctx, D, Jmax, _element_tilde(ec, ctx, A, B, C, D, Jmax, a, b, c))
     for J in 0:Jmax
         key = (A, B, C, D, J, _bits(a), _bits(b), _bits(c))
         length(ec.elem) > ec.cap && empty!(ec.elem)
@@ -910,47 +913,77 @@ function elements_upto!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B:
     end
     v
 end
+# ⟨σ^D (ln σ)^J⟩ = λ^D Σ_k C(J,k) (ln λ)^{J−k} ⟨σ̃^D (ln σ̃)^k⟩ for J ≤ Jmax
+function _scale_sigma(ctx::IntegralContext{T}, D::Int, Jmax::Int, t::NTuple{3,T}) where {T}
+    isone(ctx.λ) && return t
+    sc = D >= 0 ? ctx.λ^D : inv(ctx.λ^(-D))
+    ntuple(3) do J1
+        J = J1 - 1
+        J > Jmax && return zero(T)
+        acc = zero(T)
+        for k in 0:J
+            acc += T(binomial(J, k)) * ctx.lnλ^(J - k) * t[k+1]
+        end
+        sc * acc
+    end
+end
 
-"`_element_tilde` for J = 0..Jmax together (shared sums)."
-function _element_tilde_upto(ec::ElementCache{T}, ctx::IntegralContext{T}, A, B, C, D, Jmax,
-                             a::Float64, b::Float64, c::Float64) where {T}
+"⟨σ̃^D (ln σ̃)^J⟩ for J = 0..Jmax."
+function _element_tilde(ec::ElementCache{T}, ctx::IntegralContext{T}, A, B, C, D, Jmax,
+                        a::Float64, b::Float64, c::Float64) where {T}
+    ρ = _rhos(T, a, b, c); W = eltype(_kq_vector(T))
+    rkey = (_bits(b + c), _bits(a + c), _bits(a + b)); l = _kernel_monomials(A, B, C, D, Jmax)
+    mk, ms = (x -> _Monomials{T,W}(x === nothing ? Tuple{Int,Int,Int,T}[] : _monomials!(ec, ctx, x...))).((l === nothing ? nothing : l[2:5], D < 0 ? nothing : (A, B, C, D)))
+    v = _element_sums(ctx, identity, mk, ms, _invpowers(map(x -> _towide(W, x), ρ), A + B + C + max(D, 0) + 1),
+                      (_, P, Q, R) -> map(x -> _towide(W, x), _kernels_cached!(ec, ctx, l[1], P + 1, Q + 1, R + 1, ρ..., rkey)), A, B, C, D, Jmax)
+    map(x -> _fromwide(T, x), v)
+end
+# The sums are done with the digits of the kernel sums, for one element (`lift` = identity) or for eight exponent sets (`WideVec`).
+struct _Monomials{T,W<:WideFloat}
+    list::Vector{Tuple{Int,Int,Int,T}}      # as from `_monomials!`
+    c::Vector{W}                            # its coefficients
+end
+_Monomials{T,W}(l::Vector) where {T,W} = _Monomials{T,W}(l, W[_towide(W, x[4]) for x in l])
+# From the monomials `mk` of the kernels, those of ⟨σ̃^D⟩ (D ≥ 0), the powers of 1/ρ, and kern(n, P, Q, R) for monomial n of mk
+function _element_sums(ctx::IntegralContext{T}, lift::L, mk::_Monomials{T,W}, ms::_Monomials{T,W}, pows, kern::F, A, B, C, D, Jmax) where {T,W,L,F}
     (A >= 0 && B >= 0 && C >= 0) || throw(ArgumentError("negative powers ($A,$B,$C)"))
     0 <= Jmax <= 2 || throw(ArgumentError("J=$Jmax"))
-    ta, tb_, tc = T(a), T(b), T(c)
-    ρu, ρv, ρw = tb_ + tc, ta + tc, ta + tb_
-    (ρu > 0 && ρv > 0 && ρw > 0) || throw(ArgumentError("divergent exponents (a,b,c)=($a,$b,$c)"))
-    rkey = (_bits(b + c), _bits(a + c), _bits(a + b))
-    tmp = zero(T)
+    k(x::T) = lift(_towide(W, x)); S0 = S1 = S2 = z = lift(zero(W))
     if D < 0
         R = -D
         R < A + B + C + 3 || throw(ArgumentError("not integrable: R=$R, min(p+q+r)=$(A + B + C)"))
-        κ = R - 1
-        S0 = zero(T); S1 = zero(T); S2 = zero(T)
-        for (p, q, r, w) in _monomials!(ec, ctx, A, B, C, 0)
-            K = _kernels_cached!(ec, ctx, κ, p + 1, q + 1, r + 1, ρu, ρv, ρw, rkey)
-            S0 = _acc2!(S0, tmp, w, K[1])
-            Jmax >= 1 && (S1 = _acc2!(S1, tmp, w, K[2]))
-            Jmax == 2 && (S2 = _acc2!(S2, tmp, w, K[3]))
+        @inbounds for n in eachindex(mk.c)
+            p, q, r, _ = mk.list[n]; w = lift(mk.c[n]); K = kern(n, p, q, r)
+            S0 += w * K[1]
+            Jmax >= 1 && (S1 += w * K[2])
+            Jmax == 2 && (S2 += w * K[3])
         end
-        iG = ctx.invΓ[R]; ψ = ctx.ψ[R]
-        t0 = 2 * iG * S0
-        t1 = Jmax >= 1 ? -2 * iG * (S1 - ψ * S0) : zero(T)
-        t2 = Jmax == 2 ? 2 * iG * (S2 - 2ψ * S1 + (ψ * ψ - ctx.ψ1[R]) * S0) : zero(T)
-        return (t0, t1, t2)
+        iG = k(ctx.invΓ[R]); ψ = k(ctx.ψ[R])
+        return (2 * iG * S0, Jmax >= 1 ? -2 * iG * (S1 - ψ * S0) : z,
+                Jmax == 2 ? 2 * iG * (S2 - 2 * ψ * S1 + (ψ * ψ - k(ctx.ψ1[R])) * S0) : z)
     end
-    SD = _smoment_half(ec, ctx, A, B, C, D, ρu, ρv, ρw, rkey)
-    t0 = 2 * SD
-    Jmax == 0 && return (t0, zero(T), zero(T))
-    K1 = zero(T); K2 = zero(T)
-    for (P, Q, R, w) in _monomials!(ec, ctx, A, B, C, D + 1)
-        K = _kernels_cached!(ec, ctx, 0, P + 1, Q + 1, R + 1, ρu, ρv, ρw, rkey)
-        K1 = _acc2!(K1, tmp, w, K[2])
-        Jmax == 2 && (K2 = _acc2!(K2, tmp, w, K[3]))
+    # D ≥ 0:  ⟨σ̃^D ln σ̃⟩ = −K₁ − γ S_D,   ⟨σ̃^D ln²σ̃⟩ = K₂ + 2γK₁ + (γ² − π²/6) S_D
+    #   K_j = Σ ... ∫ (ln t)^j N_{D+1}(t) dt (N_m(t) = ⟨σ̃^m e^{−tσ̃}⟩ expanded in monomials)
+    #   S_D = ⟨σ̃^D⟩/2 = Σ c_PQR P!Q!R! ρu^{−P−1} ρv^{−Q−1} ρw^{−R−1}
+    iu, iv, iw = pows
+    @inbounds for n in eachindex(ms.c)
+        P, Q, R, _ = ms.list[n]
+        S0 += lift(ms.c[n]) * iu[P+2] * iv[Q+2] * iw[R+2]
     end
-    γ = ctx.γE
-    t1 = 2 * (-K1 - γ * SD)
-    t2 = Jmax == 2 ? 2 * (K2 + 2γ * K1 + (γ * γ - ctx.π2o6) * SD) : zero(T)
-    (t0, t1, t2)
+    Jmax == 0 && return (2 * S0, z, z)
+    @inbounds for n in eachindex(mk.c)
+        P, Q, R, _ = mk.list[n]; w = lift(mk.c[n]); K = kern(n, P, Q, R)
+        S1 += w * K[2]
+        Jmax == 2 && (S2 += w * K[3])
+    end
+    γ = k(ctx.γE)
+    (2 * S0, -2 * (S1 + γ * S0), Jmax == 2 ? 2 * (S2 + 2 * γ * S1 + (γ * γ - k(ctx.π2o6)) * S0) : z)
+end
+"Powers of 1/ρ (entry k+1 is ρ^{−k}) up to n."
+_invpowers(ρ::NTuple{3,X}, n::Int) where {X} = map(ρ) do r
+    x = inv(r); v = Vector{X}(undef, n + 1); v[1] = one(x)
+    for k in 1:n; v[k+1] = v[k] * x; end
+    v
 end
 
 # Element integrals with σ̃ = u + v + c_w w.
@@ -959,7 +992,6 @@ end
 # Int128) and equal monomials are combined before integrating. ∫ u^P v^Q w^R e^{−ρ·} = P!Q!R!/(ρu^{P+1} ρv^{Q+1} ρw^{R+1}), so
 #     ⟨σ̃^m⟩ = 2 Σ c_PQR P!Q!R! ρu^{−P−1} ρv^{−Q−1} ρw^{−R−1}, and the kernel sum is Σ c_PQR P!Q!R! K(κ; P+1, Q+1, R+1).
 # There are at most (A+B+C+m+1)(A+B+C+m+2)/2 monomials, far fewer than the (A+1)(B+1)(C+1)·(m+1)(m+2)/2 expansion terms.
-# BigFloat runs the sums with in-place MPFR operations.
 
 """
 Integer coefficients of (v+w)^A (u+w)^B (u+v)^C σ̃^m: (P, Q, R) → coefficient per power l of c_w (entry l+1), exact.
@@ -1023,7 +1055,6 @@ _monomials!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, C::Int
             out
         end
     end
-# dry runs use the real monomial lists too (`ctx.monos` is shared with the recording context and reused by the elements)
 
 # monomials for w₂ ≠ 1 (c_u ≠ 1): σ̃^m = Σ m!/(i!k!l!) (c_u u)^i v^k (c_w w)^l, integer coefficients per (power i of c_u, power l of c_w) in BigInt.
 function _monomials_cu(ctx::IntegralContext{T}, A::Int, B::Int, C::Int, m::Int) where {T}
@@ -1049,80 +1080,6 @@ function _monomials_cu(ctx::IntegralContext{T}, A::Int, B::Int, C::Int, m::Int) 
         push!(out, (P, Q, R, c * ctx.fact[P+1] * ctx.fact[Q+1] * ctx.fact[R+1]))
     end
     out
-end
-
-"Powers of 1/ρ (entry k+1 is ρ^{−k}) up to n (task-local memo, extended when needed)."
-function _invpowers!(ec::ElementCache{T}, rkey, ρu::T, ρv::T, ρw::T, n::Int) where {T}
-    pw = get(ec.ipow, rkey, nothing)
-    if pw === nothing || length(pw[1]) < n + 1
-        mk(ρ) = (x = inv(ρ); v = Vector{T}(undef, n + 1); v[1] = one(T); for k in 1:n; v[k+1] = v[k] * x; end; v)
-        pw = ec.ipow[rkey] = (mk(ρu), mk(ρv), mk(ρw))
-    end
-    pw
-end
-
-# acc += x*y*z (BigFloat uses tmp, no allocation; two product roundings and one sum rounding, same order for both types)
-@inline _acc3!(acc::BigFloat, tmp::BigFloat, x::BigFloat, y::BigFloat, z::BigFloat) =
-    (mpfr_mul!(tmp, x, y); mpfr_mul!(tmp, tmp, z); mpfr_add!(acc, acc, tmp); acc)
-@inline _acc3!(acc, tmp, x, y, z) = acc + x * y * z
-@inline _acc2!(acc::BigFloat, tmp::BigFloat, x::BigFloat, y::BigFloat) = (mpfr_mul!(tmp, x, y); mpfr_add!(acc, acc, tmp); acc)
-@inline _acc2!(acc, tmp, x, y) = acc + x * y
-
-"⟨σ̃^m⟩/2 = Σ c_PQR P!Q!R! ρu^{−P−1} ρv^{−Q−1} ρw^{−R−1}."
-function _smoment_half(ec::ElementCache{T}, ctx::IntegralContext{T}, A, B, C, m, ρu::T, ρv::T, ρw::T, rkey) where {T}
-    mono = _monomials!(ec, ctx, A, B, C, m)
-    iu, iv, iw = _invpowers!(ec, rkey, ρu, ρv, ρw, A + B + C + m + 1)
-    s = zero(T); tmp = zero(T); x = zero(T)
-    @inbounds for (P, Q, R, c) in mono
-        x = _acc2!(zero!(x), tmp, c, iu[P+2])          # x = c ρu^{−P−1}
-        s = _acc3!(s, tmp, x, iv[Q+2], iw[R+2])
-    end
-    s
-end
-zero!(x::BigFloat) = (ccall((:mpfr_set_zero, :libmpfr), Cvoid, (Ref{BigFloat}, Cint), x, 1); x)
-zero!(x) = zero(x)
-
-function _element_tilde(ec::ElementCache{T}, ctx::IntegralContext{T}, A, B, C, D, J,
-                        a::Float64, b::Float64, c::Float64) where {T}
-    (A >= 0 && B >= 0 && C >= 0) || throw(ArgumentError("negative powers ($A,$B,$C)"))
-    0 <= J <= 2 || throw(ArgumentError("J=$J"))
-    ta, tb_, tc = T(a), T(b), T(c)
-    ρu, ρv, ρw = tb_ + tc, ta + tc, ta + tb_
-    (ρu > 0 && ρv > 0 && ρw > 0) || throw(ArgumentError("divergent exponents (a,b,c)=($a,$b,$c)"))
-    rkey = (_bits(b + c), _bits(a + c), _bits(a + b))
-
-    J == 0 && D >= 0 && return 2 * _smoment_half(ec, ctx, A, B, C, D, ρu, ρv, ρw, rkey)
-    tmp = zero(T)
-    if D < 0
-        R = -D
-        R < A + B + C + 3 || throw(ArgumentError("not integrable: R=$R, min(p+q+r)=$(A + B + C)"))
-        κ = R - 1
-        S0 = zero(T); S1 = zero(T); S2 = zero(T)
-        for (p, q, r, w) in _monomials!(ec, ctx, A, B, C, 0)
-            K = _kernels_cached!(ec, ctx, κ, p + 1, q + 1, r + 1, ρu, ρv, ρw, rkey)
-            S0 = _acc2!(S0, tmp, w, K[1])
-            J >= 1 && (S1 = _acc2!(S1, tmp, w, K[2]))
-            J == 2 && (S2 = _acc2!(S2, tmp, w, K[3]))
-        end
-        iG = ctx.invΓ[R]; ψ = ctx.ψ[R]
-        J == 0 && return 2 * iG * S0
-        J == 1 && return -2 * iG * (S1 - ψ * S0)
-        ψ1 = ctx.ψ1[R]
-        return 2 * iG * (S2 - 2ψ * S1 + (ψ * ψ - ψ1) * S0)
-    end
-    # D ≥ 0, J ∈ {1,2}:
-    #   ⟨σ̃^D ln σ̃⟩  = −K₁ − γ S_D,   ⟨σ̃^D ln²σ̃⟩ = K₂ + 2γK₁ + (γ² − π²/6) S_D
-    #   K_j = Σ ... ∫ (ln t)^j N_{D+1}(t) dt (N_m(t) = ⟨σ̃^m e^{−tσ̃}⟩ expanded in monomials)
-    SD = _smoment_half(ec, ctx, A, B, C, D, ρu, ρv, ρw, rkey)
-    K1 = zero(T); K2 = zero(T)
-    for (P, Q, R, w) in _monomials!(ec, ctx, A, B, C, D + 1)
-        K = _kernels_cached!(ec, ctx, 0, P + 1, Q + 1, R + 1, ρu, ρv, ρw, rkey)
-        K1 = _acc2!(K1, tmp, w, K[2])
-        J == 2 && (K2 = _acc2!(K2, tmp, w, K[3]))
-    end
-    γ = ctx.γE
-    J == 1 && return 2 * (-K1 - γ * SD)
-    2 * (K2 + 2γ * K1 + (γ * γ - ctx.π2o6) * SD)
 end
 
 # =============================================================================
@@ -1213,7 +1170,7 @@ function _element_split_stu(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int
 end
 
 function _stu_S(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, C::Int, R::Int, i::Int) where {T}
-    wb = T === BigFloat ? precision(BigFloat) : round(Int, -log2(Float64(eps(T))))
+    wb = _workbits(T)
     hb = wb + 64
     v = setprecision(BigFloat, hb) do
         y, w, φ, lnφ = get!(ec.stuleg, hb) do
@@ -1440,7 +1397,5 @@ end
 
 include("gaussr.jl")          # element integrals with the r₁₂ Gaussian
 
-# compile the default engine while the package is precompiled (about 15 s at the first call otherwise)
-ccall(:jl_generating_output, Cint, ()) == 1 && kernels(KernelQuadrature(), Float64x4, 0, 1, 1, 1, map(Float64x4, (1, 1, 2, 2))...)
 
 end # module Integrals

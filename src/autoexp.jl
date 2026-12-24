@@ -92,7 +92,7 @@ Choose exponent sets (α, β, γ) one at a time at stage `n` (greedy).
   `nstates` energies.
 - Gain of a set = decrease of the objective ÷ increase of the symmetrized dimension M. Stop when it falls below the gain of raising
   the stage n → n+1 with the current sets, or at `maxsets` sets.
-- Candidates that do not take the Cholesky path in the working precision (Float64x4 by default) are re-solved in BigFloat
+- Candidates that do not take the Cholesky path in the working precision (Wide256 by default) are re-solved in BigFloat
   `bigbits` bits (fallback energies are upper bounds but understate the gain).
 - `budget = M_b`: instead of stopping, raise the stage and compare candidates again, until M at stage n+1 reaches M_b or `maxsets`.
   The decision is always the local gain at the current M (no extrapolation).
@@ -136,7 +136,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
     mk(ps) = ExponentSets(getindex.(ps, 1), getindex.(ps, 2), getindex.(ps, 3))
     kw = Dict{Symbol,Any}(kwargs)
     ctx = get(kw, :auto_precision, false) ? nothing :
-          IntegralContext(get(kw, :T, Float64x4), get(kw, :engine, KernelQuadrature()), get(kw, :logvar, LogVariable());
+          IntegralContext(get(kw, :T, Wide256), get(kw, :engine, KernelQuadrature(get(kw, :T, Wide256))), get(kw, :logvar, LogVariable());
                           kernel_cap=cache_cap, elem_cap=cache_cap)
     # Candidates whose S is intractable in the working precision are re-solved in BigFloat bigbits bits instead of the dense
     # fallback (much faster; fallback energies are subspace upper bounds and understate the gain of diffuse candidates)
@@ -171,7 +171,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
         memdiag > 0 && nevall[] % memdiag == 0 && memline()
         # with memdiag > 0, also print the sets and stage of each candidate (the memory line, with two GCs, only every k evaluations)
         memdiag > 0 && (println(io, "    [candidate] eval ", nevall[], " stage ", m, " sets ", ps); flush(io))
-        bigT = get(kw, :T, Float64x4) === BigFloat
+        bigT = get(kw, :T, Wide256) === BigFloat
         skipx4 = ctx !== nothing && !bigT && any(f -> f[2] <= m && issubset(f[1], ps), x4fail)
         skipx4 && (nskip[] += 1)
         r = try
@@ -224,7 +224,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
     same(c, s) = near(c, s) || (exch && near((c[2], c[1], c[3]), s))
     # Cost gate: for split log variables, skip sets whose self pair (2α, 2β, 2γ) needs an (x,y) grid of more than 4096 nodes
     # (`_split_nodes`; printed once per set); such grids cost tens of GB per evaluation.
-    lvs = get(kw, :logvar, LogVariable()); digs = -log10(Float64(eps(get(kw, :T, Float64x4))))
+    lvs = get(kw, :logvar, LogVariable()); digs = -log10(Float64(eps(get(kw, :T, Wide256))))
     heavyseen = Set{NTuple{3,Float64}}()
     function light(c)
         lvs.split || return true

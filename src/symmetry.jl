@@ -87,23 +87,10 @@ function assemble_projected(sym::Exchange, hd::HamiltonianData{T}, ctx, es::Expo
     any(==(0), mirror) && error("basis is not closed under exchange (call symmetrize_basis first)")
     reps = [i for i in eachindex(basis) if i <= mirror[i] && !(sym.sign < 0 && mirror[i] == i)]
     C = ExchangeMap(length(basis), reps, mirror, sym.sign)
-    if packed && T === BigFloat
-        tab = _filled_table(hd, ctx, es, basis; rows=reps, ntasks=ntasks, kw...)
-        H, S = _fill_packed_exchange(tab, reps, mirror, sym.sign, ntasks; progress=progress, io=io, spill_dirs=spill_dirs, dscale=dscale)
-        return (H, S, C)
-    end
-    H, S = assemble(hd, ctx, es, basis; rows=reps, ntasks=ntasks, progress=progress, io=io, kw...)
-    Mx = length(reps); s = T(sym.sign)
-    Hx = Matrix{T}(undef, Mx, Mx); Sx = Matrix{T}(undef, Mx, Mx)
-    Threads.@threads for b in 1:Mx
-        j = reps[b]; pj = mirror[j]
-        for a in 1:Mx
-            Hx[a, b] = H[a, j] + s * H[a, pj]
-            Sx[a, b] = S[a, j] + s * S[a, pj]
-        end
-    end
-    Hx = (Hx + Hx') / 2; Sx = (Sx + Sx') / 2
-    (Hx, Sx, C)
+    tab = _filled_table(hd, ctx, es, basis; rows=reps, ntasks=ntasks, kw...)
+    H, S = _fill(tab, [(i, mirror[i], sym.sign) for i in reps], ntasks; symmetric=true, packed=packed, progress=progress, io=io,
+                 spill_dirs=spill_dirs, dscale=dscale)
+    (H, S, C)
 end
 
 """

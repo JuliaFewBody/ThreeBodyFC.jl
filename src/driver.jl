@@ -101,6 +101,8 @@ end
 Solve system `sys` by the FC method with exponent sets `es` (the caller's object is not modified). `stages` is the set of
 stages n (number of FC iterations) to solve; the result is a vector of `StageResult`.
 
+- `T`: the number type: `Wide256` (261 bits) by default, or `Wide512`, another `WideFloat`, `Float64x4`, or `BigFloat` at the current
+  `precision(BigFloat)`. Kernels are computed in the same precision (`engine = KernelQuadrature(T)`).
 - `reference`: reference energy as a string (a Float64 is limited to 16 digits and triggers a warning); with `nstates > 1`
   a vector of strings per state.
 - `progress = 30`: print assembly progress every 30 seconds.
@@ -135,14 +137,14 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   H − σS over and factors only the new columns (`chol_lower_ozaki!(A; done=m)`, work ∝ M³ − m³). This applies to packed
   BigFloat, Ozaki-size matrices, no exchange projection, nstates = 1 and a previous energy, and needs `FCRule(dedup=false)`.
 """
-function run_fc(sys::ThreeBody, es0::ExponentSets; T::Type=Float64x4, kwargs...)
+function run_fc(sys::ThreeBody, es0::ExponentSets; T::Type=Wide256, kwargs...)
     # A keyword T is only a DataType to the compiler; without this barrier it infers the solver for an arbitrary T (minutes of startup)
     Base.inferencebarrier(_run_fc)(T, sys, es0; kwargs...)
 end
 
 function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 stages=1:3, rule::FCRule=FCRule(),
-                engine::KernelEngine=KernelQuadrature(), logvar::LogVariable=LogVariable(),
+                engine::KernelEngine=KernelQuadrature(T), logvar::LogVariable=LogVariable(),
                 symmetry::Symmetry=NoSymmetry(), solver::Solver=default_solver(),
                 normalize::Bool=true, reference=nothing, io::IO=stdout, ndigits::Int=21,
                 ntasks::Int=Threads.nthreads(), outdir=nothing, checkpoint::Bool=outdir !== nothing,
@@ -226,7 +228,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     # Re-solve the remaining stages `rest` in BigFloat with `bits` bits (kernels in BigFloat). `retry` is the stage that hit the wall.
     function _rerun(rest, bits, retry)
         if context === nothing           # the integral memory so far is not reused; release it first
-            Integrals._clear!(ctx.store); Integrals._clear!(ctx.elems)
+            Integrals._clear!(ctx.store); Integrals._clear!(ctx.tables); Integrals._clear!(ctx.elems)
         end
         _release!()
         setprecision(BigFloat, bits) do
@@ -278,6 +280,12 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         need = _need_gb(sp, T, Mdim, oocb)
         ooc = sp === :HSL ? OOCSolve(String(spill_dir), oocb, spill_evict ? :cache : :rss) : nothing
         spill_dirs = sp === :none ? (nothing, nothing) : (String(spill_dir), sp in (:HS, :HSL) ? String(spill_dir) : nothing)
+        if need > max_mem_gb && T <: WideFloat && packed !== false && auto_precision       # packed BigFloat matrices take a third and can be on disk
+            println(io, @sprintf("stage n=%d has M=%d and would need about %.3g GB in %s (max_mem_gb=%.3g GB): packed BigFloat matrices from here", n, Mdim,
+                                 need, T, max_mem_gb))
+            flush(io)
+            return StageResult[results; _rerun([m for m in stages if m >= n], _bits(T), 0)]
+        end
         if need > max_mem_gb
             println(io, @sprintf("stop: stage n=%d has M=%d and needs about %.3g GB in %s%s (max_mem_gb=%.3g GB)", n, Mdim, need,
                                  T === BigFloat ? "BigFloat $(precision(BigFloat)) bits" : string(T),
@@ -318,7 +326,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         close_exponent_sets!(hd, es, basis)
         # Check that the elements fit the exponent range of Float64-based types (for high L the diagonal of S can exceed 1e500).
         # Assemble a few diagonal elements at the extremes; if out of range, switch to BigFloat without assembling.
-        if T !== BigFloat
+        if !(T <: Union{BigFloat,WideFloat})
             lo, hi = _magnitude_probe(hd, ctx, es, basis, ntasks)
             if !(_MAG_LO < lo && hi < _MAG_HI)
                 bits = max(256, 64 * cld(_bits(T), 64))
@@ -335,7 +343,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
             end
         end
         loaded = (outdir !== nothing && resume) ? _load_checkpoint(outdir, n, basis, es, cptag) : nothing
-        # Normalize while filling (packed, no checkpoint: checkpoints hold the unnormalized H, S; bit-identical to diagonal_normalize).
+        # Normalize while filling (packed, no checkpoint: checkpoints hold the unnormalized H, S; equal to diagonal_normalize up to rounding).
         # With its own integral memory, the last stage releases the memory during assembly.
         dsc = normalize && loaded === nothing && !(checkpoint && !iswarm) ? Ref{Any}(nothing) : nothing
         H, S, C = loaded === nothing ? assemble_projected(symmetry, hd, ctx, es, basis; ntasks=ntasks, progress=progress, io=io,
@@ -460,9 +468,9 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                     "failed and " * (!auto_precision ? "auto_precision=false (BigFloat $(curbits) bits)" :
                                      !drop_exact ? "drop_exact=false (BigFloat $(curbits) bits)" :
                                      "the precision cannot be raised beyond max_bits=$max_bits (BigFloat $(curbits) bits); raise max_bits or use fewer exponent sets") *
-                    # with Float64x4 kernels the elements stop at ~1e-64, so raising only the working precision does not help
-                    (ctx.engine isa KernelQuadrature && !(ctx.engine isa KernelQuadrature{BigFloat}) && isfinite(sminprev) && sminprev < 1e-55 ?
-                     @sprintf("; the previous smallest eigenvalue of S, %.1e, is near the kernel precision (Float64x4, ~1e-64): use engine=KernelQuadrature(BigFloat)", sminprev) : ""))
+                    # the elements have no more digits than the kernels, so raising only the working precision does not help
+                    (_kernel_eps(ctx.engine) > 0 && isfinite(sminprev) && sminprev < 1e9 * _kernel_eps(ctx.engine) ?
+                     @sprintf("; the previous smallest eigenvalue of S, %.1e, is near the kernel precision (%.1e): use engine=KernelQuadrature(BigFloat)", sminprev, _kernel_eps(ctx.engine)) : ""))
             flush(io); return results
         end
         if auto_precision && wall && !isempty(rest) && canraise
@@ -517,7 +525,7 @@ _release!(M::Integer) = M >= _RELEASE_MIN ? _release!() : nothing
 const _RELEASE_MIN = 2000
 _trim_heap() = (Sys.islinux() && ccall(:malloc_trim, Cint, (Csize_t,), 0); nothing)
 
-_bits(::Type{T}) where {T} = T === BigFloat ? precision(BigFloat) : round(Int, -log2(Float64(eps(T))))
+const _bits = Integrals._workbits
 
 # Magnitude range (log10) in which Float64-exponent types (Float64x4 etc.) keep all digits of the elements: below Float64's
 # 1e308 with a margin for sums, and above 1e-244 so that the last limb (relative 1e-64) does not underflow.
@@ -595,15 +603,19 @@ end
 _build_gb(::Type{T}, M::Integer) where {T} = T === BigFloat ? _BUILD_C[] * Float64(M)^1.5 / 1e9 : 0.0
 const _BUILD_C = Ref(10930.0)    # tests set it to 0 so that the solve estimate alone chooses the storage
 
+"Relative precision of the kernels of a quadrature with a fixed number type; 0 for BigFloat (follows the precision) and other engines."
+_kernel_eps(::KernelQuadrature{Q}) where {Q} = Q === BigFloat ? 0.0 : Float64(eps(Q))
+_kernel_eps(_) = 0.0
+
 # Precision wall. After removing exact dependencies S is positive definite in exact arithmetic, so a failing Cholesky or an
 # unconverged residual means near dependence (λmin of S reached eps·M). λmin decreases by a nearly constant ratio per stage,
 # so the next stage is extrapolated from the previous ratio and the wall is announced one stage ahead.
 function _precision_wall(sol::Solution, sminprev::Float64, ::Type{T}, n::Int, M::Int, drop_exact::Bool;
                          warn::Bool=true, engine=nothing) where {T}
     drop_exact || return false
-    hint = T === BigFloat ? "raise setprecision(BigFloat, …)" : "use T=BigFloat (with setprecision)"
-    T === BigFloat && engine isa KernelQuadrature && !(engine isa KernelQuadrature{BigFloat}) && precision(BigFloat) > 212 &&
-        (hint = "the kernel quadrature is still Float64x4 (elements to ~1e-64), so raising only the working precision does not help; use engine=KernelQuadrature(BigFloat) (automatic with auto_precision=true)")
+    hint = T === BigFloat ? "raise setprecision(BigFloat, …)" : T === Wide256 ? "use T=Wide512" : "use T=BigFloat (with setprecision)"
+    T === BigFloat && _kernel_eps(engine) > Float64(eps(T)) &&
+        (hint = "the kernel quadrature has fewer digits (elements to ~$(@sprintf("%.0e", _kernel_eps(engine)))), so raising only the working precision does not help; use engine=KernelQuadrature(BigFloat) (automatic with auto_precision=true)")
     ε = Float64(eps(T))
     if sol.method !== :cholesky
         warn && @warn "stage n=$n: S is not tractable in the working precision even after removing exact dependencies ($(sol.method)); near dependence exhausts the precision. Without enough digits E is not even an upper bound, so check that E is stable when raising the precision. $hint" maxlog = 1
@@ -625,7 +637,7 @@ end
 
 Only generate the bases and return M per stage (and the dense H, S memory). No assembly or solve; for planning.
 """
-function count_basis(sys::ThreeBody, es0::ExponentSets; stages=1:5, T::Type=Float64x4,
+function count_basis(sys::ThreeBody, es0::ExponentSets; stages=1:5, T::Type=Wide256,
                      rule::FCRule=FCRule(), logvar::LogVariable=LogVariable(),
                      symmetry::Symmetry=NoSymmetry(), io::IO=stdout, L::Int=0, unnatural::Bool=false)
     sys, es0, _ = orient(sys, es0, symmetry; io=io)
@@ -754,11 +766,11 @@ Asymmetry max|H − Hᵀ| / max|H| of the raw (unsymmetrized) H. About eps of th
 integrals are consistent; the first check after adding a potential, log variable or exponent set. The default basis is a
 small set with d ≠ 0 and logarithms (A, B, C ∈ 0:1, d ∈ −1:1, j ∈ 0:1, exponent set 1).
 """
-function hermiticity(sys::ThreeBody, es0::ExponentSets; logvar::LogVariable=LogVariable(), T::Type=Float64x4,
+function hermiticity(sys::ThreeBody, es0::ExponentSets; logvar::LogVariable=LogVariable(), T::Type=Wide256,
                      basis::Vector{Key}=Key[(A, B, C, d, j, 1, 0) for A in 0:1 for B in 0:1 for C in 0:1 for d in -1:1
                                             for j in 0:1 if A + B + C + d >= 0])
     check_exponents(es0)
-    hd = HamiltonianData(sys, logvar, T); ctx = IntegralContext(T, KernelQuadrature(), logvar)
+    hd = HamiltonianData(sys, logvar, T); ctx = IntegralContext(T, KernelQuadrature(T), logvar)
     M = length(basis)
     H1 = assemble(hd, ctx, copy(es0), basis; rows=1:M-1)[1]       # a subset of rows is not symmetrized
     H2 = assemble(hd, ctx, copy(es0), basis; rows=M:M)[1]
