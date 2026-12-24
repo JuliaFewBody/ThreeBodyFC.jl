@@ -65,13 +65,7 @@ export P4, LaplacianProduct, EnergyMinusVSquared, Retardation, ArakiSucherPart, 
     short_range_sets, bethe_intermediate, bethe_spectrum, bethe_log, bethe_logarithm, qed_leading, complex_rotation
 end
 
-# While the package is precompiled, run a small calculation with the default number type and with the type the precision is raised to (each takes
-# about a minute to compile at the first call otherwise)
-if ccall(:jl_generating_output, Cint, ()) == 1
-    let sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
-        run_fc(sys; stages=1:2, io=devnull)
-        run_fc(sys; stages=1:2, T=Wide512, io=devnull)
-    end
-end
+# Compile a calculation with the default number type while the package is precompiled (more than a minute at the first call otherwise)
+ccall(:jl_generating_output, Cint, ()) == 1 && run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); stages=1:2, io=devnull)
 
 end
