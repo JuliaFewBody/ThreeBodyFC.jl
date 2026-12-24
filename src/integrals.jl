@@ -32,6 +32,27 @@ _workbits(::Type{T}) where {T} = T === BigFloat ? precision(BigFloat) : T <: Wid
 "An extended-precision value as BigFloat (Float64x4 exactly, as the sum of its limbs)."
 _tobig(x) = hasproperty(x, :_limbs) ? sum(BigFloat.(x._limbs)) : BigFloat(x)
 
+# --- MPFR constants
+# exp, log and Ei of BigFloat take ln 2, π and γ from caches that all threads share behind a read-write lock. When a thread
+# recomputes a constant at a higher precision, it allocates while it holds the lock; if the garbage collector starts there, the
+# threads that wait for the lock never reach a safepoint and the process hangs. So one task fills the caches well above the
+# working precision before threads use them. `Ei` works internally at up to a few times the precision of its argument.
+const _MPFR_WARM = Threads.Atomic{Int}(0)
+const _MPFR_WARM_LOCK = ReentrantLock()
+__init__() = (_MPFR_WARM[] = 0; nothing)      # a value stored by precompilation would not match the caches of this process
+function _warm_mpfr_constants(bits::Int=precision(BigFloat))
+    _MPFR_WARM[] >= bits && return nothing
+    lock(_MPFR_WARM_LOCK) do
+        _MPFR_WARM[] >= bits && return nothing
+        z = BigFloat(; precision=8bits + 4096)
+        ccall((:mpfr_const_euler, :libmpfr), Int32, (Ref{BigFloat}, Int32), z, 0)
+        ccall((:mpfr_const_log2, :libmpfr), Int32, (Ref{BigFloat}, Int32), z, 0)
+        ccall((:mpfr_const_pi, :libmpfr), Int32, (Ref{BigFloat}, Int32), z, 0)
+        _MPFR_WARM[] = bits
+        return nothing
+    end
+end
+
 # --- Constants at integer arguments (computed in BigFloat with 64 bits more than the working precision, at least 1152, then rounded to T)
 # Their precision must follow the working precision: fixed 512-bit constants produced spurious eigenvalues once the smallest
 # eigenvalue of S fell below their error.
@@ -562,6 +583,7 @@ end
 
 function IntegralContext(::Type{T}, engine::KernelEngine; βσ::Float64=0.0, split::Bool=false, w2::Float64=1.0, nmax::Int=300,
                          kernel_cap::Int=20_000_000, elem_cap::Int=20_000_000, nleg::Int=192, nab::Int=80) where {T}
+    _warm_mpfr_constants()
     λb = _big(() -> 1 + BigFloat(βσ))     # 1+βσ without Float64 rounding
     split && w2 != 1 && throw(ArgumentError("split requires w₂ = 1"))
     cwb = _big(() -> (1 + BigFloat(w2)) / λb); cub = _big(() -> (BigFloat(w2) + BigFloat(βσ)) / λb)

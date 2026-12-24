@@ -1274,3 +1274,10 @@ end
         @test exponent(e + big(2.0)^-100000) < 8 - bits
     end
 end
+
+@ts "MPFR constants are computed before threads use them" begin
+    setprecision(BigFloat, 1000) do
+        ThreeBodyFC.Integrals.IntegralContext(BigFloat, KernelQuadrature(BigFloat))
+        @test ThreeBodyFC.Integrals._MPFR_WARM[] >= 1000
+    end
+end
