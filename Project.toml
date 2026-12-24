@@ -1,7 +1,7 @@
 name = "ThreeBodyFC"
 uuid = "1869996a-39bd-4d03-8762-515c9d8689da"
 authors = ["Satoshi Mitsui", "Shuhei Ohno"]
-version = "0.1.3"
+version = "0.1.4"
 
 [deps]
 GenericLinearAlgebra = "14197337-ba66-59df-a3e3-ca00e7dcff7a"
@@ -19,7 +19,7 @@ WideFloats = {url = "https://github.com/JuliaFewBody/WideFloats.jl"}
 
 [compat]
 GenericLinearAlgebra = "0.4"
-HighPrecisionLinearAlgebra = "0.1.10"
+HighPrecisionLinearAlgebra = "0.1.11"
 LinearAlgebra = "1"
 MultiFloats = "2, 3"
 Printf = "1"

@@ -12,6 +12,8 @@ using Printf
 using HighPrecisionLinearAlgebra
 using HighPrecisionLinearAlgebra: _el, _put!     # element pointers of packed storage and storing a WideFloat there
 
+const Packed = Union{SymPacked,WidePacked}       # symmetric matrices that store the lower triangle
+
 include("integrals.jl")          # lowest layer: element integrals (submodule independent of the FC method)
 using .Integrals
 using .Integrals: _big, _tobig, _abgrid, _split_nodes, _store_get, _store_put!, _workbits, _kq_vector, _towide, _fromwide, elements_by_sets   # internal parts used by assembly and the driver

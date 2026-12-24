@@ -18,7 +18,7 @@ end
 `H[r, j] = ⟨φ_{rows[r]}|H|φ_j⟩`, likewise `S` (size length(rows) × M).
 If `rows` is everything, symmetric matrices are returned (for each pair i < j only the side with fewer Hφ terms is computed).
 If `rows` is a subset, the raw unsymmetrized H is returned (used by `hermiticity`).
-With `packed=true` and BigFloat, the result is the packed lower triangle (`SymPacked`, about 1/3 of the memory; the same values).
+With `packed=true` and BigFloat or WideFloat, the result is the packed lower triangle (`SymPacked`, `WidePacked`; 1/3 to 3/8 of the memory).
 `progress > 0` prints the fraction of finished columns, elapsed and remaining time to `io` every `progress` seconds.
 `dscale = Ref{Any}(nothing)` normalizes by the diagonal of S while filling and stores D = diag(S)^{−1/2} in `dscale[]`.
 `spill_dirs = (dirH, dirS)` (packed only) puts H and/or S in memory-mapped files in these directories.
@@ -421,6 +421,9 @@ end
 end
 
 _store!(A::SymPacked, i, j, x) = (_put!(_el(A, i, j), x); nothing)
+_store!(A::WidePacked, i, j, x) = _store!(A.P, i, j, x)
+_packed(::Type{BigFloat}, n; kw...) = SymPacked(n; precision=precision(BigFloat), kw...)
+_packed(::Type{WideFloat{D}}, n; kw...) where {D} = WidePacked{D}(n; kw...)
 _store!(A::Matrix{T}, i, j, x) where {T} = (@inbounds A[i, j] = _fromwide(T, x); nothing)
 "Copy the lower triangle to the upper one."
 function _mirror!(A::Matrix)
@@ -453,7 +456,7 @@ function _fill(tab::ElementTable{T}, list, ntasks::Int; symmetric::Bool, packed:
         end
         dscale[] = T[_fromwide(T, x) for x in D]
     end
-    H, S = symmetric && packed && T === BigFloat ? map(d -> SymPacked(N; precision=precision(BigFloat), dir=d), spill_dirs) :
+    H, S = symmetric && packed && T <: Union{BigFloat,WideFloat} ? map(d -> _packed(T, N; dir=d), spill_dirs) :
            (Matrix{T}(undef, R, N), Matrix{T}(undef, R, N))
     _fill_rows!(H, S, tab.index, vals, funs, order, D, V, ntasks, symmetric, progress, io)
     symmetric && H isa Matrix && (_mirror!(H); _mirror!(S))

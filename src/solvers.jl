@@ -83,7 +83,7 @@ _with_note(s::Solution{T}, note) where {T} =
                 ndropped=s.ndropped, lambda_min=s.lambda_min, lambda_max=s.lambda_max, note=note, smin=s.smin)
 
 "Scale by the diagonal of S: S' = DSD, H' = DHD, D = diag(S)^{−1/2} (eigenvalues unchanged; packed storage in place)."
-diagonal_normalize(H::SymPacked, S::SymPacked) = (D = diagonal_scale!(H, S); (H, S, D))
+diagonal_normalize(H::Packed, S::Packed) = (D = diagonal_scale!(H, S); (H, S, D))
 function diagonal_normalize(H::Matrix{T}, S::Matrix{T}) where {T}
     D = [inv(sqrt(S[i, i])) for i in axes(S, 1)]
     Hn = similar(H); Sn = similar(S)
@@ -103,9 +103,9 @@ end
 _residual_from(Hc, Sc, E) = Float64(norm(Hc - E * Sc) / (norm(Hc) + abs(E) * norm(Sc)))
 
 # The non-Cholesky solvers work on dense matrices.
-solve(s::Union{PivotedSubset,CanonicalCut}, H::SymPacked, S::SymPacked; kw...) = solve(s, Matrix(H), Matrix(S); kw...)
+solve(s::Union{PivotedSubset,CanonicalCut}, H::Packed, S::Packed; kw...) = solve(s, Matrix(H), Matrix(S); kw...)
 _dense(A) = A
-_dense(P::SymPacked) = Matrix(P)
+_dense(P::Packed) = Matrix(P)
 
 """
     OOCSolve(dir, budget, evict)
@@ -138,12 +138,12 @@ end
 _chol_fn(oz::Bool, ::Nothing) = oz ? _chol_oz! : chol_lower_persist!
 _chol_fn(oz::Bool, o::OOCSolve) = oz ? (A -> chol_lower_ozaki_ooc!(A; budget=o.budget, evict=o.evict)) : chol_lower_persist!
 _factor_like(S, ::Nothing) = fresh(S)
-function _factor_like(S::SymPacked, o::OOCSolve)
-    L = SymPacked(size(S, 1); precision=S.prec, dir=o.dir, evict=o.evict === :cache)
+function _factor_like(S::Packed, o::OOCSolve)
+    L = _work_like(S, o)
     copyto!(L, S); o.evict === :cache ? evict!(L) : release_pages!(L)
     L
 end
-_factor_like(S, o::OOCSolve) = throw(ArgumentError("spill = :HSL requires packed BigFloat matrices (SymPacked)"))
+_factor_like(S, o::OOCSolve) = throw(ArgumentError("spill = :HSL requires packed matrices"))
 
 # `nofallback = true`: if the Cholesky path fails, return method = :cholesky_failed (E = NaN) without running the fallback
 # (used by auto_precision, which re-solves at higher precision anyway).
@@ -317,8 +317,9 @@ end
 solve_excited(s::Solver, H, S, lower; kw...) = _with_note(canonical_roots(H, S, length(lower) + 1)[end], "excited:canonical")
 
 "Scratch storage shaped like S (distinct elements for dense BigFloat)."
-_work_like(S::SymPacked, ooc=nothing) = ooc === nothing ? SymPacked(size(S, 1); precision=S.prec) :
-    SymPacked(size(S, 1); precision=S.prec, dir=ooc.dir, evict=ooc.evict === :cache)
+_work_like(S::Packed, ooc=nothing) = ooc === nothing ? _packed_like(S) : _packed_like(S; dir=ooc.dir, evict=ooc.evict === :cache)
+_packed_like(S::SymPacked; kw...) = SymPacked(size(S, 1); precision=S.prec, kw...)
+_packed_like(S::WidePacked{D}; kw...) where {D} = WidePacked{D}(size(S, 1); kw...)
 _work_like(S::AbstractMatrix, ooc=nothing) = fresh(S)
 
 const _REFINE_ROUNDS = 6
@@ -349,6 +350,9 @@ function _smin_estimate(L::AbstractMatrix{T}; maxit::Int=30, rtol::Float64=1e-2)
     est
 end
 
+_same_prec(A::SymPacked, B::SymPacked) = A.prec == B.prec
+_same_prec(A::WidePacked, B::WidePacked) = true
+
 function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz::Bool=false, δ0=nothing;
                      ooc::Union{Nothing,OOCSolve}=nothing, factor_S::Bool=true, etol_rel::Float64=0.0, restol::Float64=1e-30, reuse=nothing, keep=nothing) where {T}
     chol! = _chol_fn(oz, ooc)
@@ -368,14 +372,14 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         δ = δ0 === nothing || !(δ0 > 0) ? 1e-6 : 2 * Float64(δ0)
         etol = etol_rel > 0 && δ0 !== nothing && δ0 > 0 ? T(etol_rel * Float64(δ0)) : nothing
         pr = ooc === nothing ? nothing : Ref{Any}(nothing)      # receives (H c, S c) when the matrices are on disk
-        canfac = oz && ooc === nothing && L isa SymPacked      # factors can be reused across stages
+        canfac = oz && ooc === nothing && L isa Packed         # factors can be reused across stages
         canfac || (reuse = nothing; keep = nothing)
         # a factor whose σ was moved up during the rounds is not handed on (it may lie above the next stage's E)
         _keep!(r, m, σin) = keep === nothing || r[5] != σin || (keep[] = (L=L, σ=r[5], reused=m))
         # Reuse of the previous factor: same σ, copy the old factor into the leading block and factor only the new
         # columns. Only the first factorization is a restart; if it fails (σ above the new E₁) the usual σ is used.
-        if reuse !== nothing && reuse.L isa SymPacked && reuse.L.prec == L.prec && reuse.L.M < size(L, 1)
-            m = reuse.L.M; first = Ref(true)
+        if reuse !== nothing && typeof(reuse.L) === typeof(L) && _same_prec(reuse.L, L) && size(reuse.L, 1) < size(L, 1)
+            m = size(reuse.L, 1); first = Ref(true)
             chr!(A) = first[] ? (first[] = false; copy_leading!(A, reuse.L); chol!(A; done=m)) : chol!(A)
             r = lowest_eig_si(H, S, reuse.σ; chol! = chr!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
             σr = reuse.σ; reuse = nothing
@@ -388,7 +392,7 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         end
         return :shift_not_below_E1
     end
-    Y = H isa SymPacked ? Matrix(H) : fresh(H); trsm!(Y, L)   # L⁻¹H (dense)
+    Y = H isa Packed ? Matrix(H) : fresh(H); trsm!(Y, L)   # L⁻¹H (dense)
     P = permutedims(Y); trsm!(P, L)                            # L⁻¹HL⁻ᵀ (H symmetric)
     M = size(P, 1)
     P64 = Float64.(P); P64 .= (P64 .+ P64') ./ 2
