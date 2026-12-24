@@ -242,6 +242,25 @@ end
         end
         @test e50.nrefined[] > 0
     end
+    setprecision(BigFloat, 320) do                # tables and sums of the types other than BigFloat (WideFloats, eight nodes at a time)
+        ref = KernelQuadrature(BigFloat); big_ = ThreeBodyFC._tobig
+        for (Q, tol) in ((Float64x4, 1e-61), (Float64x3, 1e-45), (Float64x2, 1e-29))
+            eng = KernelQuadrature(Q)
+            for (κ, Nu, Nv, Nw) in ((0, 1, 1, 1), (0, 0, 2, 0), (5, 2, 3, 4), (1, 15, 15, 10), (20, 8, 9, 10)), cu in (1.0, 0.75)
+                a = (0.3, 402.6, 402.1, 2.0, cu)
+                k = ThreeBodyFC.kernels(eng, Q, κ, Nu, Nv, Nw, Q.(a)...)
+                r = ThreeBodyFC.kernels(ref, BigFloat, κ, Nu, Nv, Nw, BigFloat.(a)...)
+                @test all(abs(big_(k[j]) - r[j]) <= tol * (abs(r[j]) + r[1]) for j in 1:3)
+            end
+        end
+        tb = ThreeBodyFC.Integrals._kq_table(KernelQuadrature(), 1.0, 2.0, 3.0, 1.0)
+        full = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, 1, length(tb.s), 1)         # any range of nodes, also inside one group of eight
+        for cutat in (1000, 1003, 1008, 1009)
+            l = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, 1, cutat, 1); m = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, cutat + 1, cutat + 3, 1)
+            h = ThreeBodyFC.Integrals._kq_sum(tb, 3, 2, 3, 4, 0.0, cutat + 4, length(tb.s), 1)
+            @test all(abs(big_(l[j] + m[j] + h[j] - full[j])) <= 1e-61 * abs(big_(full[1])) * 200^2 for j in 1:4)
+        end
+    end
     setprecision(BigFloat, 256) do
         c1 = IntegralContext(BigFloat, KernelQuadrature(BigFloat); βσ=0.3, nmax=40)
         c2 = IntegralContext(BigFloat, KernelQuadrature(BigFloat); βσ=0.3, nmax=40)
