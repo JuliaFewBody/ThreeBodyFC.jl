@@ -24,7 +24,7 @@ using WideFloats: Wide256, WideFloat, WideVec, WideVector, carryfixed, fromfixed
 using HighPrecisionLinearAlgebra: mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_set!
 
 export KernelEngine, KernelQuadrature, kernels, IntegralContext, ElementCache, element!, element_split!, elements_upto!,
-       prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_range
+       prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_range, GaussTable3, gauss_table3
 
 "Bits of the working type."
 _workbits(::Type{T}) where {T} = T === BigFloat ? precision(BigFloat) : T <: WideFloat ? precision(T) : round(Int, -log2(Float64(eps(T))))

@@ -225,10 +225,17 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
              for (a, c) in unique((k[10], k[11]) for k in keys))
     # Gaussian tables: p, q ranges per (a, c, η), including the shifts by W
     need = Dict{NTuple{3,Int},NTuple{4,Int}}()
+    need3 = Dict{NTuple{4,Int},NTuple{5,Int}}()                    # α ≠ β: (a, b, c, η) → ranges of C, m, q
     for k in keys
         iszero(reinterpret(Float64, k[9])) && continue
         k[5] == 0 || throw(ArgumentError("the r₁₂ Gaussian requires no logarithm (j = 0)"))
         for ((p, q, s), _) in W[(k[10], k[11])]
+            if k[6] != k[7]
+                local g3 = (k[6], k[7], k[8], k[9]); local AB = k[1] + p + k[2] + q
+                local o3 = get(need3, g3, (typemax(Int), typemin(Int), 0, typemax(Int), typemin(Int)))
+                need3[g3] = (min(o3[1], k[3] + s), max(o3[2], k[3] + s), max(o3[3], AB), min(o3[4], k[4]), max(o3[5], k[4] + AB))
+                continue
+            end
             (pr, qr) = gauss_range(k[1] + p, k[2] + q, k[3] + s, k[4])
             g = (k[6], k[8], k[9])
             o = get(need, g, (typemax(Int), typemin(Int), typemax(Int), typemin(Int)))
@@ -243,6 +250,14 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
                                (r_[1], r_[2]), (r_[3], r_[4]))    # α = β, so e^{−a r₁ − a r₂} = e^{−a s}
     end
     gtab = Dict(glist[i][1] => gtabs[i] for i in eachindex(glist))
+    glist3 = collect(need3)
+    gtabs3 = Vector{GaussTable3{T}}(undef, length(glist3))
+    Threads.@threads :dynamic for i in eachindex(glist3)
+        local g, r_ = glist3[i]
+        gtabs3[i] = gauss_table3(T, reinterpret(Float64, g[1]), reinterpret(Float64, g[2]), reinterpret(Float64, g[3]),
+                                 reinterpret(Float64, g[4]), (r_[1], r_[2]), r_[3], (r_[4], r_[5]))
+    end
+    gtab3 = Dict(glist3[i][1] => gtabs3[i] for i in eachindex(glist3))
     vals = Vector{T}(undef, length(keys))
     if all(k -> iszero(reinterpret(Float64, k[9])), keys)
         # No Gaussian: collect the 8-tuple elements shifted by the angular weights without duplicates, compute them with the
@@ -297,7 +312,8 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
                 while (i = Threads.atomic_add!(next, 1)) <= length(keys)
                     local k = keys[i]
                     local v = zero(T)
-                    local gt = iszero(reinterpret(Float64, k[9])) ? nothing : gtab[(k[6], k[8], k[9])]
+                    local gt = iszero(reinterpret(Float64, k[9])) ? nothing :
+                               k[6] == k[7] ? gtab[(k[6], k[8], k[9])] : gtab3[(k[6], k[7], k[8], k[9])]
                     for ((p, q, s), w) in W[(k[10], k[11])]
                         v += w * (gt === nothing ?
                                   _element_from_key!(ec, ctx, (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])) :

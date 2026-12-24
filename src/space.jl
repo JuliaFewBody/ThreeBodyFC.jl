@@ -90,13 +90,15 @@ describe(io::IO, lv::LogVariable) =
 
 Check that every set decays (perimetric exponents (β+γ, α+γ, α+β) all positive; r₁ = v+w, r₂ = u+w, r₁₂ = u+v),
 so that errors appear here rather than deep inside the parallel assembly. With a Gaussian (η > 0) only α + β > 0 is
-needed, but the Gaussian element integrals require α = β for all sets.
+needed; sets with and without a Gaussian, and with α ≠ β, can be mixed.
 """
 function check_exponents(es::ExponentSets)
     if _gaussian(es)
         for k in 1:length(es)
-            es.α[k] == es.β[k] && es.α[k] > 0 ||
-                throw(ArgumentError("with a Gaussian (η > 0), all sets need α = β > 0 (set $k: α=$(es.α[k]), β=$(es.β[k]))"))
+            a, b, g = es.α[k], es.β[k], es.γ[k]
+            a + b > 0 || throw(ArgumentError("exponent set $k needs α + β > 0 (α=$a, β=$b)"))
+            es.η[k] > 0 || (b + g > 0 && a + g > 0) ||
+                throw(ArgumentError("exponent set $k = (α, β, γ) = ($a, $b, $g) without a Gaussian does not decay"))
         end
         return nothing
     end
