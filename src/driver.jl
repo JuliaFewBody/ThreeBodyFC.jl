@@ -121,21 +121,22 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
 - `nstates = k`: the lowest k states of the symmetry (excited states by lifted inverse iteration, `solve_excited`;
   `r.states`, `r.errors`). The first stage without previous energies uses the dense eigendecomposition; without `E0`,
   lower stages are solved as warm-up (not in the results).
-- `spill = :auto` (packed BigFloat only): per stage, the first storage whose estimate fits `max_mem_gb`: `:none` (all in RAM),
+- `spill = :auto` (packed matrices only): per stage, the first storage whose estimate fits `max_mem_gb`: `:none` (all in RAM),
   `:H`, `:HS` (H, or H and S, in memory-mapped files in `spill_dir`, deleted on creation), `:HSL` (the Cholesky storage too, factored out of
   core within `ooc_budget_gb`; default 1/8 of a matrix, or what `max_mem_gb` leaves with `:auto`). `:H` and `:HS` are bit-identical to RAM, `:HSL` agrees up to rounding.
   The storage chosen is printed when it is not RAM. `spill_evict = true` also drops the pages from the page cache.
 - `stage_offsets` (default none): set k uses the functions of stage n + stage_offsets[k] (non-negative integers, one per set), which
   distributes the basis over the sets and changes the function space. Sets added by generation may only be exchange images.
 - `on_matrices`: function called with the matrices and basis of each stage as a NamedTuple (used by `complex_rotation`).
-- `packed` (default: true for BigFloat): assemble and solve with packed lower triangles (`SymPacked`, about 1/3 of the memory).
+- `packed` (default: true for WideFloat and BigFloat): assemble and solve with packed lower triangles (`WidePacked`, `SymPacked`; 1/3 to 3/8 of the
+  memory).
 - `L ≥ 1`: total angular momentum with natural parity; seed components a = 0 ((l₁,l₂) = (0,L)), a = 0 and L without
   symmetrization; `seed_components` (e.g. `0:L`) overrides. `unnatural = true`: unnatural parity ((−1)^{L+1}, l₁ + l₂ = L + 1,
   𝒴_a = (z₁u₂ − z₂u₁) u₁^a u₂^{L−1−a}, a = 0..L−1). `symmetry` is the exchange sign of the spatial wave function.
 - Basis order: the previous stage's basis comes first in its previous order, new functions after (in key order), so the
   leading block of the matrix is the previous stage's matrix. `reuse_factor = true` then carries the Cholesky factor of
-  H − σS over and factors only the new columns (`chol_lower_ozaki!(A; done=m)`, work ∝ M³ − m³). This applies to packed
-  BigFloat, Ozaki-size matrices, no exchange projection, nstates = 1 and a previous energy, and needs `FCRule(dedup=false)`.
+  H − σS over and factors only the new columns (`chol_lower_ozaki!(A; done=m)`, work ∝ M³ − m³). This applies to packed,
+  Ozaki-size matrices, no exchange projection, nstates = 1 and a previous energy, and needs `FCRule(dedup=false)`.
 """
 function run_fc(sys::ThreeBody, es0::ExponentSets; T::Type=Wide256, kwargs...)
     # A keyword T is only a DataType to the compiler; without this barrier it infers the solver for an arbitrary T (minutes of startup)
@@ -157,7 +158,8 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 spill_evict::Bool=false, ooc_budget_gb::Real=0, reuse_factor::Bool=true, on_matrices=nothing, stage_offsets=nothing,
                 _order::NTuple{3,Int}=(1, 2, 3), _retry_stage::Int=0) where {T}
     spill in (:auto, :none, :H, :HS, :HSL) || throw(ArgumentError("spill must be :auto, :none, :H, :HS or :HSL"))
-    canspill = T === BigFloat && (packed === nothing || packed)      # only packed BigFloat matrices can be on disk
+    usepacked = packed !== false && T <: Union{BigFloat,WideFloat}
+    canspill = usepacked                                          # only packed matrices can be on disk
     sys_in = sys
     sys, es0, π = orient(sys, es0, symmetry; io=io)    # reorder internally if the identical pair is not at 1, 2
     order = π == (1, 2, 3) ? _order : π
@@ -277,15 +279,9 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         Mdim = _symdim(xsym, basis, es, Lc)
         sp = spill === :auto ? (canspill ? _auto_spill(T, Mdim, max_mem_gb, ooc_budget_gb) : :none) : spill
         oocb = _ooc_budget(sp, T, Mdim, max_mem_gb, ooc_budget_gb, spill === :auto)
-        need = _need_gb(sp, T, Mdim, oocb)
+        need = _need_gb(sp, T, Mdim, oocb; packed=usepacked)
         ooc = sp === :HSL ? OOCSolve(String(spill_dir), oocb, spill_evict ? :cache : :rss) : nothing
         spill_dirs = sp === :none ? (nothing, nothing) : (String(spill_dir), sp in (:HS, :HSL) ? String(spill_dir) : nothing)
-        if need > max_mem_gb && T <: WideFloat && packed !== false && auto_precision       # packed BigFloat matrices take a third and can be on disk
-            println(io, @sprintf("stage n=%d has M=%d and would need about %.3g GB in %s (max_mem_gb=%.3g GB): packed BigFloat matrices from here", n, Mdim,
-                                 need, T, max_mem_gb))
-            flush(io)
-            return StageResult[results; _rerun([m for m in stages if m >= n], _bits(T), 0)]
-        end
         if need > max_mem_gb
             println(io, @sprintf("stop: stage n=%d has M=%d and needs about %.3g GB in %s%s (max_mem_gb=%.3g GB)", n, Mdim, need,
                                  T === BigFloat ? "BigFloat $(precision(BigFloat)) bits" : string(T),
@@ -310,9 +306,9 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         end
         # carry the previous factor over if the leading block is the previous basis and the extra matrix fits
         if fac !== nothing
-            mprev = fac.L.M; fgb = sympacked_elbytes(fac.L.prec) * mprev * (mprev + 1) / 2 / 1e9
+            mprev = size(fac.L, 1); fgb = _packed_gb(T, mprev)
             usable = reuse_factor && sp !== :HSL && Mdim == length(basis) && length(basis) > mprev && view(basis, 1:mprev) == fackeys &&
-                     fac.L.prec == _bits(T) && Eprev !== nothing
+                     Eprev !== nothing
             # The old σ is farther from the new E; the per-iteration contraction is (E − σ)/gap, so the iteration count grows as
             # 1/log(contraction). With a gap of 1e-3|E|, skip the reuse if it would need more than 1.33× the iterations of the usual σ.
             if usable
@@ -347,7 +343,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         # With its own integral memory, the last stage releases the memory during assembly.
         dsc = normalize && loaded === nothing && !(checkpoint && !iswarm) ? Ref{Any}(nothing) : nothing
         H, S, C = loaded === nothing ? assemble_projected(symmetry, hd, ctx, es, basis; ntasks=ntasks, progress=progress, io=io,
-                                                                    packed=packed === nothing ? T === BigFloat : packed,
+                                                                    packed=usepacked,
                                                                     release_cache=context === nothing && n == maximum(stages),
                                                                     spill_dirs=spill_dirs, dscale=dsc) : loaded
         loaded === nothing && checkpoint && !iswarm && _save_checkpoint(outdir, n, basis, es, H, S, C, cptag)
@@ -356,7 +352,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         # D is the normalizing diagonal (H, S are already normalized), nothing without normalization
         on_matrices === nothing || iswarm || on_matrices((; n=n, H=H, S=S, D=D, hd=hd, ctx=ctx, es=es, basis=basis, symmetry=symmetry,
                                                          ntasks=ntasks, io=io))
-        if sp !== :none && H isa SymPacked        # sync the pages touched by the assembly and drop them (moves a loaded checkpoint to disk)
+        if sp !== :none && H isa Packed        # sync the pages touched by the assembly and drop them (moves a loaded checkpoint to disk)
             spill!(H, spill_dirs[1]; evict=spill_evict); spill_evict ? evict!(H) : release_pages!(H)
             sp in (:HS, :HSL) && (spill!(S, spill_dirs[2]; evict=spill_evict); spill_evict ? evict!(S) : release_pages!(S))
         end
@@ -367,10 +363,10 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         canraise = auto_precision && drop_exact && curbits < max_bits
         # skip_fallback: the caller (auto_exponents candidate evaluation) discards non-Cholesky results and re-solves itself
         skipfb = (canraise || skip_fallback) && solver isa CholeskyInverseIteration
-        # Carry the factor to the next stage (packed BigFloat, no projection, ground state only, more stages to come).
+        # Carry the factor to the next stage (packed, no projection, ground state only, more stages to come).
         # dedup = true drops some previous keys at the next stage, so the leading block would differ: print a hint once instead.
         dd = rule isa FCRule && rule.dedup && rule.collect === :monomial
-        kp0 = reuse_factor && solver isa CholeskyInverseIteration && T === BigFloat && H isa SymPacked && C === nothing && sp !== :HSL &&
+        kp0 = reuse_factor && solver isa CholeskyInverseIteration && H isa Packed && C === nothing && sp !== :HSL &&
               nstates == 1 && n < maximum(stages)
         if kp0 && dd && !ddnote[] && solver.ozaki_min <= size(S, 1)
             println(io, "hint: FCRule(dedup=false) lets the next stage reuse this factorization (it spans the same space)")
@@ -564,19 +560,20 @@ end
 # 56 + bits/8 bytes.
 _elem_bytes(::Type{T}) where {T} = T === BigFloat ? 56 + precision(BigFloat) ÷ 8 : sizeof(T)
 const _MEM_FACTOR = 2.2
-_matrix_gb(::Type{T}, M::Integer) where {T} = _MEM_FACTOR * Float64(M)^2 * _elem_bytes(T) / 1e9
+_matrix_gb(::Type{T}, M::Integer; packed::Bool=true) where {T} =      # packed WideFloat: three triangles and a tenth
+    packed && T <: WideFloat ? 3.3 * _packed_gb(T, M) : _MEM_FACTOR * Float64(M)^2 * _elem_bytes(T) / 1e9
 _default_mem_gb() = 0.5 * Sys.total_memory() / 1e9
 
 # RAM (GB) per storage. Solving keeps 3 (:none), 2 (:H) or 1 (:HS) matrices, i.e. 1, 2/3, 1/3 of _matrix_gb; :HSL the Cholesky budget and
 # scratch. In RAM the left-looking Cholesky also keeps the residues of L. No storage goes below the assembly peak `_build_gb`.
-function _need_gb(sp::Symbol, ::Type{T}, M::Integer, oocb::Real) where {T}
-    solve = sp === :none ? _matrix_gb(T, M) : sp === :H ? _matrix_gb(T, M) * 2 / 3 : sp === :HS ? _matrix_gb(T, M) / 3 :
+function _need_gb(sp::Symbol, ::Type{T}, M::Integer, oocb::Real; packed::Bool=true) where {T}
+    solve = sp === :none ? _matrix_gb(T, M; packed=packed) : sp === :H ? _matrix_gb(T, M) * 2 / 3 : sp === :HS ? _matrix_gb(T, M) / 3 :
             oocb / 1e9 + _matrix_gb(T, M) * 0.2 / _MEM_FACTOR
     sp === :HSL || (solve += _crt_left_gb(T, M, T === BigFloat ? precision(BigFloat) : HighPrecisionLinearAlgebra.nbits_of(T)))
     max(solve, _build_gb(T, M))
 end
 "GB of one packed lower triangle."
-_packed_gb(::Type{T}, M::Integer) where {T} = Float64(M) * (M + 1) / 2 * (T === BigFloat ? HighPrecisionLinearAlgebra.sympacked_elbytes(precision(BigFloat)) : sizeof(T)) / 1e9
+_packed_gb(::Type{T}, M::Integer) where {T} = Float64(M) * (M + 1) / 2 * (T <: Union{BigFloat,WideFloat} ? sympacked_elbytes(_bits(T)) : sizeof(T)) / 1e9
 "Disk space (GB): one matrix for :H, two for :HS, three for :HSL plus one for excited states."
 _disk_gb(sp::Symbol, ::Type{T}, M::Integer, nstates::Int) where {T} =
     _packed_gb(T, M) * (sp === :H ? 1 : sp === :HS ? 2 : sp === :HSL ? 3 + (nstates > 1) : 0)

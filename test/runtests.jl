@@ -1034,6 +1034,27 @@ end
     end
 end
 
+@ts "WideFloat matrices: packed, on disk and with a reused factor as dense ones" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); es = ExponentSets([2.0, 2.0], [2.0, 1.0], [0.0, 0.5])
+    for X in (Wide256, Wide512)
+        kw = (; stages=1:3, T=X, symmetry=Exchange(+1), io=devnull, nstates=2, auto_precision=false, solver=CholeskyInverseIteration(ozaki_min=32))
+        types = Set{Any}(); see(m) = push!(types, typeof(m.H))
+        E(; k...) = [[x.E for x in s.states] for s in run_fc(he, es; kw..., on_matrices=see, k...)]
+        d = E(packed=false); @test types == Set([Matrix{X}]); empty!(types)
+        p = E(); @test types == Set([ThreeBodyFC.WidePacked{length(one(X).c.d)}])
+        near(a, b) = all(maximum(abs, x - y) < 1e16 * eps(X) for (x, y) in zip(a, b))        # smin of S is 3e-21 at the last stage
+        @test near(p, d)
+        for m in (:H, :HS); @test E(spill=m, spill_dir=tempdir()) == p; end
+        @test near(E(spill=:HSL, spill_dir=tempdir()), p)
+    end
+    a0 = 402.1373167037964; mu = ThreeBody(("206.768262", "1.0", "7294.2996"), coulomb(-1, -1, 2))
+    esm = ExponentSets([a0, a0], [1.9997262954711914, 0.9998626708984375], [0.0, 0.0])
+    a, b = (run_fc(mu, esm; stages=1:3, T=WideFloat{8}, logvar=LogVariable(0.0; w2=0.25), rule=FCRule(dedup=false), auto_precision=false, io=devnull,
+                   solver=CholeskyInverseIteration(ozaki_min=64), reuse_factor=ru) for ru in (false, true))
+    @test occursin("factor_reused=$(length(b[2].basis))", b[3].solution.note) && !occursin("factor_reused", a[3].solution.note)
+    @test all(abs(x.E - y.E) <= 100 * max(x.solution.residual, y.solution.residual) * abs(x.E) for (x, y) in zip(a, b))
+end
+
 @ts "spill = :auto chooses the storage per stage from max_mem_gb" begin
     he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
     es = ExponentSets([2.0, 2.0], [2.0, 1.0], [0.0, 0.5])
