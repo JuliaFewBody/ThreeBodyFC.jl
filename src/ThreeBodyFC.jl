@@ -66,6 +66,10 @@ export P4, LaplacianProduct, EnergyMinusVSquared, Retardation, ArakiSucherPart, 
 end
 
 # Compile a calculation with the default number type while the package is precompiled (more than a minute at the first call otherwise)
-ccall(:jl_generating_output, Cint, ()) == 1 && run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); stages=1:2, io=devnull)
+if ccall(:jl_generating_output, Cint, ()) == 1
+    # Julia writes the native code with many threads, each of which holds a copy of all of it: 45 GB with 32 CPUs, 5 GB with 4 threads
+    haskey(ENV, "JULIA_IMAGE_THREADS") || (ENV["JULIA_IMAGE_THREADS"] = string(clamp(Sys.CPU_THREADS ÷ 2, 1, 4)))
+    run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); stages=1:2, io=devnull)
+end
 
 end

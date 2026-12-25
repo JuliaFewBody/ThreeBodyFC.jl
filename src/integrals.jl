@@ -65,6 +65,27 @@ trigamma_int(::Type{T}, R::Int) where {T} = T(_big(() -> BigFloat(π)^2 / 6 - su
 euler_gamma(::Type{T}) where {T} = T(_big(_euler))
 pi2over6(::Type{T}) where {T} = T(_big(() -> BigFloat(π)^2 / 6))
 factT(::Type{T}, n::Int) where {T} = T(factorial(BigInt(n)))
+"""
+The tables n!, 1/Γ(R), ψ(R), ψ₁(R), ln n! and C(n, k) up to `nmax`: the same numbers as the functions above give one by one, but every
+sum goes on from the one before.
+"""
+function _integer_tables(::Type{T}, nmax::Int) where {T}
+    binom = zeros(T, nmax + 1, nmax + 1); row = [BigInt(1)]                   # row n of Pascal's triangle
+    for n in 0:nmax
+        for k in 0:n÷2; binom[n+1, k+1] = x = T(row[k+1]); binom[n+1, n-k+1] = x; end
+        row = [k == 0 || k == n + 1 ? BigInt(1) : row[k] + row[k+1] for k in 0:n+1]
+    end
+    fact = [BigInt(1)]; for n in 1:nmax; push!(fact, fact[n] * n); end
+    invΓ, ψ, ψ1, lnfact = _big() do
+        γ = _euler(); z = BigFloat(π)^2 / 6; h = BigFloat(0); h2 = BigFloat(0); l = BigFloat(0); x = ntuple(_ -> BigFloat[], 4)
+        for n in 0:nmax                                                      # h = Σ 1/i, h2 = Σ 1/i², l = Σ ln i for i ≤ n
+            if n > 0; y = inv(BigFloat(n)); h += y; h2 += y^2; n > 1 && (l += log(BigFloat(n))); end
+            push!(x[4], l); n < nmax && (push!(x[1], inv(BigFloat(fact[n+1]))); push!(x[2], h - γ); push!(x[3], z - h2))
+        end
+        x
+    end
+    map(v -> T[T(x) for x in v], (fact, invΓ, ψ, ψ1, lnfact))..., binom      # (rounded with the precision of the caller)
+end
 
 # =============================================================================
 # Kernel engines
@@ -328,6 +349,15 @@ function _kq_accept(e::KernelQuadrature, ::Type{T}, level, Nu, Nv, Nw, a0, a1, a
     nothing
 end
 
+"Memory of a task of `_kernels_batch!`: its tables, and for every kernel its sums and the last group added."
+mutable struct _KQMemory{V,S}
+    buf::V
+    sums::Vector{S}
+    upto::Vector{Int}
+    used::Bool
+end
+_KQMemory{V,S}(buf::V) where {V,S} = _KQMemory{V,S}(buf, S[], Int[], false)
+
 # Kernels of one table (ρu, ρv, ρw, c_w) together. The integrand is a product of two pairs [t^{κ+1}(ρu+c_u t)^{−Nu}] and
 # [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}]; the nodes are divided into blocks of `_KQ_BLOCK` groups, and for each block a task tabulates the powers and
 # pairs that the kernels need there (one product per node and kernel remains) and adds the block to its own sums, so that everything it reads
@@ -359,20 +389,24 @@ function _kernels_batch!(st, e::KernelQuadrature, tb::_KQTable{V}, items, ::Type
     sort!(kern; by=k -> (k[1] ÷ _KQ_TILE, k[2] ÷ _KQ_TILE, k))                                     # kernels that share pairs together
     g0 = minimum(k -> k[3], kern); nb = cld(maximum(k -> k[4], kern) - g0 + 1, _KQ_BLOCK); nt = min(ntasks, nb)
     n = 8 * _KQ_BLOCK * (np + length(ks))
-    bufs = (work[] isa Vector{V} ? work[] : (work[] = V[]))::Vector{V}
-    while length(bufs) < nt; push!(bufs, V(undef, 0)); end
-    sums = [[_kq_sums(eltype(V), rng[k[5]][1]) for k in kern] for _ in 1:nt]; upto = [zeros(Int, length(kern)) for _ in 1:nt]    # last group added
+    M = _KQMemory{V,typeof(_kq_sums(eltype(V), 0.0))}; mem = (work[] isa Vector{M} ? work[] : (work[] = M[]))::Vector{M}
+    while length(mem) < nt; push!(mem, M(V(undef, 0))); end
+    foreach(x -> x.used = false, mem)
     _kq_tasks(nb, 1, nt) do t, bs
-        8groups(bufs[t]) >= n || (bufs[t] = V(undef, n + n ÷ 4))
-        for b in bs; _kq_block!(sums[t], upto[t], tb, bufs[t], powers, pairs, kern, g0 + (b - 1) * _KQ_BLOCK, np); end
+        x = mem[t]
+        if !x.used                                # its first block
+            8groups(x.buf) >= n || (x.buf = V(undef, n + n ÷ 4)); resize!(x.sums, length(kern)); resize!(x.upto, length(kern)); x.used = true
+            for (j, k) in enumerate(kern); x.sums[j] = _kq_sums(eltype(V), rng[k[5]][1]); x.upto[j] = 0; end
+        end
+        for b in bs; _kq_block!(x.sums, x.upto, tb, x.buf, powers, pairs, kern, g0 + (b - 1) * _KQ_BLOCK, np); end
     end
     retry = [Tuple{eltype(items),Int}[] for _ in 1:ntasks]
     _kq_tasks(length(kern), 64, ntasks) do t, js
         for j in js
             _, _, _, g2, i = kern[j]; a = nothing
             for s in 1:nt
-                upto[s][j] == 0 && continue
-                x = _kq_shift(sums[s][j], 8 * (g2 - upto[s][j])); a = a === nothing ? x : _kq_plus(a, x)
+                (!mem[s].used || mem[s].upto[j] == 0) && continue
+                x = _kq_shift(mem[s].sums[j], 8 * (g2 - mem[s].upto[j])); a = a === nothing ? x : _kq_plus(a, x)
             end
             key, (_, Nu, Nv, Nw, _, _, _) = items[i]; m = Nu + Nv + Nw; v = _kq_finish(tb, a, g2, rng[i][4])
             r = _kq_accept(e, T, q, Nu, Nv, Nw, v...)
@@ -599,13 +633,9 @@ function IntegralContext(::Type{T}, engine::KernelEngine; βσ::Float64=0.0, spl
             abgrids[m] = _make_abgrid(T, m, βb)
         end
     end
-    fact = [factT(T, n) for n in 0:nmax]
-    binom = [k <= n ? T(binomial(BigInt(n), BigInt(k))) : zero(T) for n in 0:nmax, k in 0:nmax]
+    fact, invΓ, ψ, ψ1, lnfact, binom = _integer_tables(T, nmax)
     IntegralContext{T,typeof(engine)}(engine, KernelStore{T}(; cap=kernel_cap), KernelTables{T}(), ElementStore{T}(; cap=elem_cap), T(λb), T(_big(() -> log(λb))), T(cwb),
-                                      euler_gamma(T), pi2over6(T), fact, binom,
-                                      [gamma_inv(T, R) for R in 1:nmax], [digamma_int(T, R) for R in 1:nmax],
-                                      [trigamma_int(T, R) for R in 1:nmax],
-                                      [T(_big(() -> logfactorial_big(n))) for n in 0:nmax],
+                                      euler_gamma(T), pi2over6(T), fact, binom, invΓ, ψ, ψ1, lnfact,
                                       split, T(βb), xl, wl, φl, lnφl, abgrids, ReentrantLock(), nab,
                                       SharedStore{NTuple{4,Int},Vector{Tuple{Int,Int,Int,T}}}(; nshards=64, cap=typemax(Int)), T(cub),
                                       # capped by entry count; beyond it emptied and recomputed (same values)
@@ -614,8 +644,6 @@ function IntegralContext(::Type{T}, engine::KernelEngine; βσ::Float64=0.0, spl
                                       SharedStore{NTuple{3,Int},Tuple{Vector{T},Vector{T},Matrix{T},Matrix{T}}}(; nshards=16, cap=2_000),
                                       SharedStore{NTuple{3,Int},Vector{Tuple{Int,Int,Int,T}}}(; nshards=64, cap=typemax(Int)))
 end
-
-logfactorial_big(n::Int) = sum((log(BigFloat(i)) for i in 2:n); init=BigFloat(0))
 
 """
     gauss_legendre01(T, n) -> (x, w)
@@ -776,8 +804,8 @@ function elements_by_sets(f::F, ctx::IntegralContext{T}, t::KernelTables{T,V}, s
     rkeys = [(_bits(b + c), _bits(a + c), _bits(a + b)) for ((a, b, c), _) in sets]
     _make_room!(t, [rk => _rhos(T, e...) for (rk, (e, _)) in zip(rkeys, sets)])
     places = [t.place[rk] for rk in rkeys]
-    at = Dict{Int,Vector{Int}}(); for (i, p) in enumerate(places); push!(get!(() -> Int[], at, p), i); end
-    at = sort!(collect(at); by=first); todo = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(at))
+    byplace = Dict{Int,Vector{Int}}(); for (i, p) in enumerate(places); push!(get!(() -> Int[], byplace, p), i); end
+    at = sort!(collect(byplace); by=first); todo = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(at))
     Threads.@threads for a in eachindex(at)                      # by table, without duplicates
         p, is = at[a]; has = t.has[p]; new = falses(length(has))
         for i in is, (A, B, C, D, J) in sets[i][2]
@@ -805,7 +833,7 @@ function elements_by_sets(f::F, ctx::IntegralContext{T}, t::KernelTables{T,V}, s
     _parallel(length(jobs), ntasks, () -> nothing) do _, n
         b, ((A, B, C, D), users) = jobs[n]; J = maximum(last, users); l = _kernel_monomials(A, B, C, D, J)
         none = mono[ml[1]]; K = t.val[b]; num = l === nothing ? Int32[] : t.lists[l]
-        v = _element_sums(ctx, WideVec, l === nothing ? none : mono[l[2:5]], D < 0 ? none : mono[(A, B, C, D)], pows[b],
+        v = _element_sums(ctx, _eight, l === nothing ? none : mono[l[2:5]], D < 0 ? none : mono[(A, B, C, D)], pows[b],
                           (n, _, _, _) -> (@inline; @inbounds g = num[n]; (loadgroup(K[1], g), loadgroup(K[2], g), loadgroup(K[3], g))), A, B, C, D, J)
         for (i, k, Ji) in users
             lane = (places[i] - 1) & 7 + 1
@@ -872,26 +900,24 @@ end
 function _prefetch_table!(ctx::IntegralContext, st, g::Vector{KV}, tasks::F, work::Ref{Any}) where {KV,F}
     # The step level depends mostly on the pole order m: try a few kernels per m at level 0 and start the rest at the
     # expected level; kernels not accepted are redone together at a finer level chosen from the error estimate
-    msum(kv) = kv[2][2] + kv[2][3] + kv[2][4]
     sort!(g; by=first)                            # choice of trial kernels independent of thread order (deterministic)
-    bym = Dict{Int,Vector{KV}}()
-    for kv in g; push!(get!(() -> KV[], bym, msum(kv)), kv); end
-    sample = KV[]; rest = KV[]
-    for v in values(bym), (i, kv) in enumerate(v)
-        push!(i in round.(Int, range(1, length(v); length=min(4, length(v)))) ? sample : rest, kv)
+    m = [kv[2][2] + kv[2][3] + kv[2][4] for kv in g]; bym = Dict{Int,Vector{Int}}()      # kernels by their numbers in g
+    for i in eachindex(g); push!(get!(() -> Int[], bym, m[i]), i); end
+    sample = Int[]; rest = Int[]
+    for v in values(bym)
+        few = round.(Int, range(1, length(v); length=min(4, length(v))))
+        for (i, k) in enumerate(v); push!(i in few ? sample : rest, k); end
     end
-    qm = Dict{Int,Int}(); pending = Dict{Int,Vector{KV}}()
-    for (kv, q2) in _kernels_batch!(st, ctx.engine, sample, ctx.cw, tasks(), 0, ctx.cu, work)
-        qm[msum(kv)] = max(get(qm, msum(kv), 0), q2)
-        push!(get!(() -> KV[], pending, q2), kv)
+    qm = Dict{Int,Int}(); pending = Dict{Int,Vector{Int}}()
+    function batch!(its, q)                       # those not accepted wait at their next level
+        redo = _kernels_batch!(st, ctx.engine, view(g, its), ctx.cw, tasks(), q, ctx.cu, work); isempty(redo) && return redo
+        number = Dict(g[i][1] => i for i in its)
+        for (kv, q2) in redo; push!(get!(() -> Int[], pending, q2), number[kv[1]]); end
+        redo
     end
-    for kv in rest; push!(get!(() -> KV[], pending, get(qm, msum(kv), 0)), kv); end
-    while !isempty(pending)
-        q = minimum(keys(pending)); its = pop!(pending, q)
-        for (kv, q2) in _kernels_batch!(st, ctx.engine, its, ctx.cw, tasks(), q, ctx.cu, work)
-            push!(get!(() -> KV[], pending, q2), kv)
-        end
-    end
+    for (kv, q2) in batch!(sample, 0); l = kv[2][2] + kv[2][3] + kv[2][4]; qm[l] = max(get(qm, l, 0), q2); end
+    for i in rest; push!(get!(() -> Int[], pending, get(qm, m[i], 0)), i); end
+    while !isempty(pending); q = minimum(keys(pending)); batch!(pop!(pending, q), q); end
 end
 
 "Expansion of (v+w)^A (u+w)^B (u+v)^C as (power p of u, q of v, r of w, coefficient)."
@@ -970,7 +996,8 @@ function _element_tilde(ec::ElementCache{T}, ctx::IntegralContext{T}, A, B, C, D
                       (_, P, Q, R) -> map(x -> _towide(W, x), _kernels_cached!(ec, ctx, l[1], P + 1, Q + 1, R + 1, ρ..., rkey)), A, B, C, D, Jmax)
     map(x -> _fromwide(T, x), v)
 end
-# The sums are done with the digits of the kernel sums, for one element (`lift` = identity) or for eight exponent sets (`WideVec`).
+# The sums are done with the digits of the kernel sums, for one element (`lift` = identity) or for eight exponent sets (`_eight`).
+@inline _eight(x) = WideVec(x)            # (a type itself as an argument is not specialized on)
 struct _Monomials{T,W<:WideFloat}
     list::Vector{Tuple{Int,Int,Int,T}}      # as from `_monomials!`
     c::Vector{W}                            # its coefficients

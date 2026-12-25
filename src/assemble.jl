@@ -56,7 +56,7 @@ function _filled_table(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::Expo
         # Last stage: the integral memory (kernels and elements) is not needed again, so release it before allocating the
         # matrices. It is comparable in size to H+S; GC alone leaves the space in the heap, so malloc_trim returns it to the OS.
         Integrals._clear!(ctx.store); Integrals._clear!(ctx.tables); Integrals._clear!(ctx.elems)
-        _release!()
+        _release!(length(basis))
     end
     tab
 end
@@ -147,7 +147,7 @@ function _element_table(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, es::ExponentSet
     up, ups = _numbered([(o[1] + 1, o[2] + 1, o[3] + 1, o[4], o[6] + 4o[5]) for o in offs])
     rk, uk = [Int32(basis[r][6]) for r in rows], [Int32(o[7]) for o in offs]
     α, β, γ = es.α, es.β, es.γ; nk = length(α)
-    eid, exps = _numbered(vec([map(v -> reinterpret(Int, v[k] + v[l]), (α, β, γ)) for k in 1:nk, l in 1:nk])); eid = reshape(eid, nk, nk)
+    pairs, exps = _numbered(vec([map(v -> reinterpret(Int, v[k] + v[l]), (α, β, γ)) for k in 1:nk, l in 1:nk])); eid = reshape(pairs, nk, nk)
     # Sums of power parts by their position in the box of all possible sums: positions add up as the powers do
     lo = ntuple(i -> minimum(x -> x[i], rps) + minimum(x -> x[i], ups), Val(5))
     len = ntuple(i -> maximum(x -> x[i], rps) + maximum(x -> x[i], ups) - lo[i] + 1, Val(5))

@@ -302,6 +302,21 @@ end
             end
         end
     end
+    let I = ThreeBodyFC.Integrals
+        for (T, bits) in ((Wide256, 256), (Float64x4, 256), (BigFloat, 300)); setprecision(BigFloat, bits) do     # the tables of constants: the numbers one by one
+            n = 60; fact, invΓ, ψ, ψ1, lnfact, binom = I._integer_tables(T, n)
+            @test all(isequal(fact[k+1], I.factT(T, k)) for k in 0:n) && all(isequal(binom[m+1, k+1], k <= m ? T(binomial(BigInt(m), BigInt(k))) : zero(T)) for m in 0:n, k in 0:n)
+            @test all(isequal(invΓ[R], I.gamma_inv(T, R)) && isequal(ψ[R], I.digamma_int(T, R)) && isequal(ψ1[R], I.trigamma_int(T, R)) for R in 1:n)
+            @test all(abs(lnfact[k+1] - T(I._big(() -> log(BigFloat(factorial(BigInt(k))))))) <= 2 * eps(T) * lnfact[k+1] for k in 0:n)
+            T === BigFloat && @test all(x -> all(y -> precision(y) == bits, x), (fact, invΓ, ψ, ψ1, lnfact, binom))
+        end; end
+        # a variable assigned twice and used in a closure, or a type as an argument, boxes every number in the inner loops
+        for f in (I.elements_by_sets, I._prefetch_table!, I._kernels_batch!, I._kq_block!, I._element_sums), m in methods(f)
+            @test !any(x -> occursin("Core.Box", string(x)), Base.uncompressed_ast(m).code)
+        end
+        T = Wide256; W = eltype(I._kq_vector(T)); X = I.WideVec{I.digits_of(I._kq_vector(T))}; M = I._Monomials{T,W}
+        @test isconcretetype(only(Base.return_types(I._element_sums, (IntegralContext{T,KernelQuadrature{T}}, typeof(I._eight), M, M, NTuple{3,Vector{X}}, typeof((n, P, Q, R) -> (zero(X), zero(X), zero(X))), Int, Int, Int, Int, Int))))
+    end
     sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); lv = LogVariable()
     hd = HamiltonianData(sys, lv, T); es = ExponentSets([1.8, 1.8], [1.8, 0.45], [0.0, 0.0])
     basis = Key[(A, B, C, 0, j, k, 0) for A in 0:1, B in 0:1, C in 0:1, j in 0:1, k in 1:2][:]
