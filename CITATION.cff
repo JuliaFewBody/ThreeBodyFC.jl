@@ -8,7 +8,7 @@ authors:
     given-names: Satoshi
   - family-names: Ohno
     given-names: Shuhei
-version: 0.1.7
+version: 0.1.8
 doi: 10.5281/zenodo.24542861
 license: MIT
 repository-code: "https://github.com/JuliaFewBody/ThreeBodyFC.jl"

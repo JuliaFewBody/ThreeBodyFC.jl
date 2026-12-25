@@ -776,16 +776,17 @@ function elements_by_sets(f::F, ctx::IntegralContext{T}, t::KernelTables{T,V}, s
     rkeys = [(_bits(b + c), _bits(a + c), _bits(a + b)) for ((a, b, c), _) in sets]
     _make_room!(t, [rk => _rhos(T, e...) for (rk, (e, _)) in zip(rkeys, sets)])
     places = [t.place[rk] for rk in rkeys]
-    todo = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(sets))
-    Threads.@threads for i in eachindex(sets)
-        has = t.has[places[i]]; new = falses(length(has))
-        for (A, B, C, D, J) in sets[i][2]
+    at = Dict{Int,Vector{Int}}(); for (i, p) in enumerate(places); push!(get!(() -> Int[], at, p), i); end
+    at = sort!(collect(at); by=first); todo = Vector{Vector{Tuple{NTuple{7,Int},Tuple{Int,Int,Int,Int,T,T,T}}}}(undef, length(at))
+    Threads.@threads for a in eachindex(at)                      # by table, without duplicates
+        p, is = at[a]; has = t.has[p]; new = falses(length(has))
+        for i in is, (A, B, C, D, J) in sets[i][2]
             l = _kernel_monomials(A, B, C, D, J)
             l === nothing || for n in t.lists[l]; has[n] || (new[n] = true); end
         end
-        todo[i] = [((t.powers[n]..., rkeys[i]...), (t.powers[n]..., t.ρ[places[i]]...)) for n in findall(new)]
+        todo[a] = [((t.powers[n]..., rkeys[is[1]]...), (t.powers[n]..., t.ρ[p]...)) for n in findall(new)]
     end
-    prefetch_kernels!(ctx, t, unique!(first, sort!(reduce(vcat, todo); by=first)), ntasks)
+    _prefetch_tables!(ctx, t, filter!(!isempty, todo), ntasks)
     # the sums: the elements (A, B, C, D) of a block of eight sets, with the sets that need them
     blocks = [Dict{NTuple{4,Int},Vector{NTuple{3,Int}}}() for _ in t.val]; pows = Vector{NTuple{3,Vector{WideVec{digits_of(V)}}}}(undef, length(blocks))
     used = unique!(sort!([(p - 1) >> 3 + 1 for p in places]))
@@ -845,13 +846,7 @@ function prefetch_kernels!(ctx::IntegralContext{T}, st, todo::Vector, ntasks::In
         for kv in todo
             push!(get!(() -> eltype(todo)[], groups, (Float64(kv[2][5]), Float64(kv[2][6]), Float64(kv[2][7]))), kv)
         end
-        gs = sort!(collect(values(groups)); by=length, rev=true)
-        # tables side by side; the tasks that find none left help with the last ones
-        left = Threads.Atomic{Int}(length(gs)); works = [Ref{Any}(nothing) for _ in 1:ntasks]
-        _kq_tasks(length(gs), 1, ntasks) do t, is
-            for i in is; _prefetch_table!(ctx, st, gs[i], () -> cld(ntasks, clamp(left[], 1, ntasks)), works[t]); Threads.atomic_sub!(left, 1); end
-        end
-        return length(todo)
+        return _prefetch_tables!(ctx, st, collect(values(groups)), ntasks)
     end
     sort!(todo; by=kv -> kv[2][2] + kv[2][3] + kv[2][4], rev=true)
     _kq_tasks(length(todo), 1, ntasks) do _, is
@@ -862,7 +857,18 @@ function prefetch_kernels!(ctx::IntegralContext{T}, st, todo::Vector, ntasks::In
     end
     length(todo)
 end
-"The kernels g of one (ρu, ρv, ρw), each batch with tasks() tasks."
+"As `prefetch_kernels!`; `gs`: the kernels by (ρu, ρv, ρw)."
+function _prefetch_tables!(ctx::IntegralContext, st, gs::Vector, ntasks::Int)
+    n = sum(length, gs; init=0)
+    ctx.engine isa KernelQuadrature || return n == 0 ? 0 : prefetch_kernels!(ctx, st, reduce(vcat, gs), ntasks)
+    sort!(gs; by=length, rev=true)
+    # tables side by side; the tasks that find none left help with the last ones
+    left = Threads.Atomic{Int}(length(gs)); works = [Ref{Any}(nothing) for _ in 1:ntasks]
+    _kq_tasks(length(gs), 1, ntasks) do t, is
+        for i in is; _prefetch_table!(ctx, st, gs[i], () -> cld(ntasks, clamp(left[], 1, ntasks)), works[t]); Threads.atomic_sub!(left, 1); end
+    end
+    n
+end
 function _prefetch_table!(ctx::IntegralContext, st, g::Vector{KV}, tasks::F, work::Ref{Any}) where {KV,F}
     # The step level depends mostly on the pole order m: try a few kernels per m at level 0 and start the rest at the
     # expected level; kernels not accepted are redone together at a finer level chosen from the error estimate

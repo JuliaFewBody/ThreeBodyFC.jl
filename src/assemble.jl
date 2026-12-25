@@ -349,12 +349,10 @@ function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, 
             v === nothing ? push!(missing_[t], id) : (tab.vals[id] = v)
         end
     end
-    todo = reduce(vcat, missing_)
-    isempty(todo) && return tab
-    wt(id) = (k = tab.keys[id]; k[1] + k[2] + k[3] + abs(k[4]) + 4(k[5] & 3))
-    sort!(todo; by=wt, rev=true)
-    # hand out elements heaviest first with an atomic counter; each task returns its local memory
-    run(f, list=todo) = begin
+    all(isempty, missing_) && return tab
+    wt(k) = k[1] + k[2] + k[3] + abs(k[4]) + 4(k[5] & 3)
+    # hand out the items heaviest first with an atomic counter; each task returns its local memory
+    run(f, list) = begin
         next = Threads.Atomic{Int}(1)
         ecs = [ElementCache{T}(; cap=cache_cap) for _ in 1:ntasks]
         @sync for t in 1:ntasks
@@ -369,29 +367,33 @@ function _compute_elements_excl!(tab::ElementTable{T}, ctx::IntegralContext{T}, 
     end
     if ctx.split
         # split elements (element_split! and below) do not use the Laplace kernels, so there is no kernel prefetch.
-        ecs = run((ec, id) -> (tab.vals[id] = _element_from_key!(ec, ctx, tab.keys[id])))
+        ecs = run((ec, id) -> (tab.vals[id] = _element_from_key!(ec, ctx, tab.keys[id])), sort!(reduce(vcat, missing_); by=id -> wt(tab.keys[id]), rev=true))
         get(ENV, "TBFC_ECDIAG", "") == "1" && _ecdiag(ecs, ctx)
         return tab
     end
-    # Elements differing only in J (same (A,B,C,D; a,b,c)) use the same kernels and share the sums, so each group is done once.
-    groups = Dict{NTuple{8,Int},Vector{Int}}()
-    for id in todo                              # todo is heaviest first; groups in the order of their first element
-        k = tab.keys[id]
-        push!(get!(() -> Int[], groups, (k[1], k[2], k[3], k[4], 0, k[6], k[7], k[8])), id)
+    # The elements by their exponents. Those differing only in J (same (A,B,C,D; a,b,c)) use the same kernels and share the sums, so each
+    # group is done once: ids[s][groups[s][k]] is group k of set s, by J.
+    parts = Vector{Dict{NTuple{3,Int},Vector{Int}}}(undef, length(missing_))
+    Threads.@threads for t in eachindex(missing_)
+        d = Dict{NTuple{3,Int},Vector{Int}}(); for id in missing_[t]; push!(get!(() -> Int[], d, tab.keys[id][6:8]), id); end
+        parts[t] = d
     end
-    gl = collect(values(groups)); sort!(gl; by=g -> wt(g[1]), rev=true)
-    jmax = [maximum(id -> tab.keys[id][5], g) for g in gl]
-    fill!(g, v) = for id in g; tab.vals[id] = _store_put!(ctx.elems, tab.keys[id], v[tab.keys[id][5]+1]); end
+    bys = foldl((x, y) -> mergewith!(append!, x, y), parts); es = sort!(collect(keys(bys))); ids = [bys[e] for e in es]
+    shapes = [NTuple{5,Int}[] for _ in es]; groups = [UnitRange{Int}[] for _ in es]
+    Threads.@threads :dynamic for s in eachindex(es)
+        v = sort!(ids[s]; by=id -> tab.keys[id][1:5]); i = 1
+        while i <= length(v)
+            k = tab.keys[v[i]]; j = i; while j < length(v) && tab.keys[v[j+1]][1:4] == k[1:4]; j += 1; end
+            push!(shapes[s], (k[1:4]..., tab.keys[v[j]][5])); push!(groups[s], i:j); i = j + 1
+        end
+    end
+    fill!(s, k, v) = for id in @view ids[s][groups[s][k]]; tab.vals[id] = _store_put!(ctx.elems, tab.keys[id], v[tab.keys[id][5]+1]); end
+    abc(s) = reinterpret.(Float64, es[s])
     if !prefetch                                # one at a time (for checks); the same values
-        run((ec, gi) -> (k = tab.keys[gl[gi][1]]; fill!(gl[gi], elements_upto!(ec, ctx, k[1], k[2], k[3], k[4], jmax[gi], reinterpret.(Float64, k[6:8])...))),
-            eachindex(gl))
+        run((ec, (s, k)) -> fill!(s, k, elements_upto!(ec, ctx, shapes[s][k]..., abc(s)...)), sort!([(s, k) for s in eachindex(es) for k in eachindex(shapes[s])]; by=((s, k),) -> wt(shapes[s][k]), rev=true))
         return tab
     end
-    bys = Dict{NTuple{3,Int},Vector{Int}}()
-    for gi in eachindex(gl); push!(get!(() -> Int[], bys, tab.keys[gl[gi][1]][6:8]), gi); end
-    es = sort!(collect(bys); by=first)
-    elements_by_sets((i, k, v) -> fill!(gl[es[i][2][k]], v), ctx, ctx.tables,
-                     [(reinterpret.(Float64, e), [(tab.keys[gl[gi][1]][1:4]..., jmax[gi]) for gi in gis]) for (e, gis) in es], ntasks)
+    elements_by_sets(fill!, ctx, ctx.tables, [(abc(s), shapes[s]) for s in eachindex(es)], ntasks)
     tab
 end
 
