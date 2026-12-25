@@ -288,6 +288,20 @@ end
             end
         end
     end
+    let W = Wide256, I = ThreeBodyFC.Integrals, e = KernelQuadrature(W), ρ = (W(2.5), W(1.75), W(2.25))      # any number of tasks: the same bits
+        items = [((N..., 1, 2, 3), (N..., ρ...)) for N in [(κ, Nu, Nv, Nw) for κ in 0:5:20 for Nu in 1:4:21 for Nv in 1:5:21 for Nw in (1, 12)]]
+        for q in (0, 4)
+            all_ = map((1, 3, 8)) do nt
+                st = I.SharedStore{NTuple{7,Int},NTuple{3,W}}(); redo = I._kernels_batch!(st, e, items, W(2), nt, q, W(0.75))
+                sort(redo), Dict(kv for sh in st.shards for kv in sh)
+            end
+            @test all_[1] == all_[2] == all_[3] && length(all_[1][1]) + length(all_[1][2]) == length(items)
+            tb = I._kq_table(e, ρ..., W(2), q, W(0.75))
+            @test all(all_[1][2]) do ((κ, Nu, Nv, Nw, _...), v)
+                v == I._kq_accept(e, W, q, Nu, Nv, Nw, I._kq_sum(tb, κ + 1, Nu, Nv, Nw, I._kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)...)...)
+            end
+        end
+    end
     sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); lv = LogVariable()
     hd = HamiltonianData(sys, lv, T); es = ExponentSets([1.8, 1.8], [1.8, 0.45], [0.0, 0.0])
     basis = Key[(A, B, C, 0, j, k, 0) for A in 0:1, B in 0:1, C in 0:1, j in 0:1, k in 1:2][:]

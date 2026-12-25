@@ -328,21 +328,22 @@ function _kq_accept(e::KernelQuadrature, ::Type{T}, level, Nu, Nv, Nw, a0, a1, a
     nothing
 end
 
-# Kernels of one table (ρu, ρv, ρw, c_w) together: tables of the node powers t^k, (ρ+t)^{−N}, and of the pairs
-# [t^{κ+1}(ρu+c_u t)^{−Nu}] and [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}] over the nodes of the kernels that use them (one product per
-# node). The result is bit-identical to `kernels`. Kernels not accepted at step h (needing finer tables) are returned with
-# their expected level for a redo. `work` keeps the memory of the tables for the next batch.
+# Kernels of one table (ρu, ρv, ρw, c_w) together. The integrand is a product of two pairs [t^{κ+1}(ρu+c_u t)^{−Nu}] and
+# [(ρv+t)^{−Nv}(ρw+c_w t)^{−Nw}]; the nodes are divided into blocks of `_KQ_BLOCK` groups, and for each block a task tabulates the powers and
+# pairs that the kernels need there (one product per node and kernel remains) and adds the block to its own sums, so that everything it reads
+# again is still in the cache. The sums are integers: the result does not depend on the division and is bit-identical to `kernels`. Kernels not
+# accepted at step h (needing finer tables) are returned with their expected level for a redo. `work` keeps the memory for the next batch.
 function _kernels_batch!(st, e::KernelQuadrature, items, cw::T, ntasks::Int, q::Int=0, cu::T=one(T), work::Ref{Any}=Ref{Any}(nothing)) where {T}
     _, (_, _, _, _, ρu, ρv, ρw) = items[1]
     _kernels_batch!(st, e, _kq_table(e, ρu, ρv, ρw, cw, q, cu), items, T, ntasks, q, work)
 end
 function _kernels_batch!(st, e::KernelQuadrature, tb::_KQTable{V}, items, ::Type{T}, ntasks::Int, q::Int, work::Ref{Any}) where {V,T}
+    isempty(items) && return Tuple{eltype(items),Int}[]
     rng = Vector{Tuple{Float64,Int,Int,Int}}(undef, length(items))      # per kernel (Emax, lo, hi, peak)
-    Threads.@threads for i in eachindex(items)
-        κ, Nu, Nv, Nw = items[i][2]
-        rng[i] = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut)
+    _kq_tasks(length(items), 256, ntasks) do _, is
+        for i in is; κ, Nu, Nv, Nw = items[i][2]; rng[i] = _kq_range(tb, κ + 1, Nu, Nv, Nw, e.cut); end
     end
-    # The groups needed of every pair (side 1: t, 1/u; side 2: 1/v, 1/w) and of every power (base 1 to 4), then their tables
+    # The groups needed of every pair (side 1: t, 1/u; side 2: 1/v, 1/w) and of every power (base 1 to 4)
     need = Dict{NTuple{3,Int},UnitRange{Int}}(); needp = Dict{NTuple{2,Int},UnitRange{Int}}()
     widen!(d, k, r) = (o = get(d, k, r); d[k] = min(first(o), first(r)):max(last(o), last(r)))
     for (i, it) in enumerate(items)
@@ -350,60 +351,61 @@ function _kernels_batch!(st, e::KernelQuadrature, tb::_KQTable{V}, items, ::Type
         widen!(need, (1, κ + 1, Nu), r); widen!(need, (2, Nv, Nw), r)
     end
     for ((side, a, b), r) in need; widen!(needp, (2side - 1, a), r); widen!(needp, (2side, b), r); end
-    # all tables lie in `buf`, group g of the table of key k at offset[k] + g
-    np = sum(length, values(needp)); n = np + sum(length, values(need))
-    old = work[]
-    buf = old isa V && groups(old) >= n ? old : (work[] = V(undef, 8(n + n ÷ 4)))::V
-    op, o = _kq_offsets(needp, 0), _kq_offsets(need, np)
-    bases = (tb.t, tb.iu, tb.iv, tb.iw)
-    _kq_fill!(((s, k), g) -> loadgroup(bases[s], g)^k, buf, op, needp, ntasks)
-    _kq_fill!(((side, a, b), g) -> loadgroup(buf, op[(2side - 1, a)] + g) * loadgroup(buf, op[(2side, b)] + g), buf, o, need, ntasks)
-    # Kernels: tiles of kernels that share pairs, each summed block after block of nodes, so that the pairs stay in the cache (the
-    # result does not depend on the order)
-    ia, ib = (_kq_positions(k for k in keys(need) if k[1] == side) for side in 1:2)
-    tile(i) = (κ = items[i][2][1]; (ia[(1, κ + 1, items[i][2][2])], ib[(2, items[i][2][3], items[i][2][4])]))
-    order = sort!([((x - 1) ÷ _KQ_TILE, (y - 1) ÷ _KQ_TILE, x, y, i) for i in eachindex(items) for (x, y) in (tile(i),)])
-    ends = [i for i in eachindex(order) if i == lastindex(order) || order[i][1:2] != order[i+1][1:2]]
-    next = Threads.Atomic{Int}(1)
+    # Their places in the memory of a task: powers, pairs of side 1, pairs of side 2
+    powers = collect(needp); np = length(powers); ip = Dict(k => i for (i, (k, _)) in enumerate(powers))
+    ks = vcat((_kq_order(k for k in keys(need) if k[1] == side) for side in 1:2)...); ik = Dict(k => np + i for (i, k) in enumerate(ks))
+    pairs = [(ip[(2side - 1, a)], ip[(2side, b)], need[(side, a, b)]) for (side, a, b) in ks]
+    kern = [(κ = it[2][1]; (ik[(1, κ + 1, it[2][2])], ik[(2, it[2][3], it[2][4])], cld(rng[i][2], 8), cld(rng[i][3], 8), i)) for (i, it) in enumerate(items)]
+    sort!(kern; by=k -> (k[1] ÷ _KQ_TILE, k[2] ÷ _KQ_TILE, k))                                     # kernels that share pairs together
+    g0 = minimum(k -> k[3], kern); nb = cld(maximum(k -> k[4], kern) - g0 + 1, _KQ_BLOCK); nt = min(ntasks, nb)
+    n = 8 * _KQ_BLOCK * (np + length(ks))
+    bufs = (work[] isa Vector{V} ? work[] : (work[] = V[]))::Vector{V}
+    while length(bufs) < nt; push!(bufs, V(undef, 0)); end
+    sums = [[_kq_sums(eltype(V), rng[k[5]][1]) for k in kern] for _ in 1:nt]; upto = [zeros(Int, length(kern)) for _ in 1:nt]    # last group added
+    _kq_tasks(nb, 1, nt) do t, bs
+        8groups(bufs[t]) >= n || (bufs[t] = V(undef, n + n ÷ 4))
+        for b in bs; _kq_block!(sums[t], upto[t], tb, bufs[t], powers, pairs, kern, g0 + (b - 1) * _KQ_BLOCK, np); end
+    end
     retry = [Tuple{eltype(items),Int}[] for _ in 1:ntasks]
-    @sync for t in 1:ntasks
-        Threads.@spawn while (ii = Threads.atomic_add!(next, 1)) <= length(ends)
-            _kq_tile!(st, retry[t], e, tb, buf, o, items, rng, @view(order[(ii == 1 ? 1 : ends[ii-1] + 1):ends[ii]]), T, q)
+    _kq_tasks(length(kern), 64, ntasks) do t, js
+        for j in js
+            _, _, _, g2, i = kern[j]; a = nothing
+            for s in 1:nt
+                upto[s][j] == 0 && continue
+                x = _kq_shift(sums[s][j], 8 * (g2 - upto[s][j])); a = a === nothing ? x : _kq_plus(a, x)
+            end
+            key, (_, Nu, Nv, Nw, _, _, _) = items[i]; m = Nu + Nv + Nw; v = _kq_finish(tb, a, g2, rng[i][4])
+            r = _kq_accept(e, T, q, Nu, Nv, Nw, v...)
+            r === nothing ? push!(retry[t], (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, v[1], v[4])))) : _store_put!(st, key, r)
         end
     end
     reduce(vcat, retry)
 end
 const _KQ_TILE = 32
 # pairs in an order in which neighbours are needed on nearly the same nodes and in the same kernels
-_kq_positions(ks) = Dict(k => i for (i, k) in enumerate(sort!(collect(ks); by=k -> k[1] == 1 ? (k[3] - k[2], k[2]) : (k[2] + k[3], k[2]))))
-function _kq_tile!(st, retry, e, tb::_KQTable{WideVector{D}}, buf::WideVector{D}, o, items, rng, order, ::Type{T}, q::Int) where {D,T}
-    ks = [(i, o[(1, items[i][2][1] + 1, items[i][2][2])], o[(2, items[i][2][3], items[i][2][4])], cld(rng[i][2], 8), cld(rng[i][3], 8)) for (_, _, _, _, i) in order]
-    a = [_kq_sums(WideFloat{D}, rng[k[1]][1]) for k in ks]
-    for b in minimum(k -> k[4], ks):_KQ_BLOCK:maximum(k -> k[5], ks), (j, (_, x, y, g1, g2)) in enumerate(ks)
-        r1, r2 = max(b, g1), min(b + _KQ_BLOCK - 1, g2)
-        r1 <= r2 && (a[j] = _kq_add(a[j], g -> (@inline; loadgroup(buf, x + g)), g -> (@inline; loadgroup(buf, y + g)), r1, r2))
-    end
-    for (j, (i, _, _, _, g2)) in enumerate(ks)
-        key, (_, Nu, Nv, Nw, _, _, _) = items[i]; m = Nu + Nv + Nw
-        sums = _kq_finish(tb, a[j], g2, rng[i][4])
-        r = _kq_accept(e, T, q, Nu, Nv, Nw, sums...)
-        r === nothing ? push!(retry, (items[i], _kq_nextlevel(e, q, m, _kq_logerr(e, q, m, sums[1], sums[4])))) : _store_put!(st, key, r)
+_kq_order(ks) = sort!(collect(ks); by=k -> k[1] == 1 ? (k[3] - k[2], k[2]) : (k[2] + k[3], k[2]))
+"The groups g:g+_KQ_BLOCK-1 of all kernels: tables of the powers and pairs in `buf`, then the sums."
+function _kq_block!(sums, upto, tb::_KQTable{WideVector{D}}, buf::WideVector{D}, powers, pairs, kern, g::Int, np::Int) where {D}
+    bases = (tb.t, tb.iu, tb.iv, tb.iw); h = g + _KQ_BLOCK - 1; at(k) = (k - 1) * _KQ_BLOCK - g + 1        # table k has group i at at(k) + i
+    for (k, ((s, m), r)) in enumerate(powers), i in max(g, first(r)):min(h, last(r)); storegroup!(buf, loadgroup(bases[s], i)^m, at(k) + i); end
+    for (k, (x, y, r)) in enumerate(pairs), i in max(g, first(r)):min(h, last(r)); storegroup!(buf, loadgroup(buf, at(x) + i) * loadgroup(buf, at(y) + i), at(np + k) + i); end
+    @inbounds for (j, (x, y, g1, g2, _)) in enumerate(kern)
+        r1, r2 = max(g, g1), min(h, g2); r1 <= r2 || continue
+        ox, oy = at(x), at(y); a = sums[j]
+        upto[j] == 0 || upto[j] == r1 - 1 || (a = _kq_shift(a, 8 * (r1 - 1 - upto[j])))
+        sums[j] = _kq_add(a, i -> (@inline; loadgroup(buf, ox + i)), i -> (@inline; loadgroup(buf, oy + i)), r1, r2); upto[j] = r2
     end
 end
-function _kq_offsets(need::Dict{K,UnitRange{Int}}, o::Int) where {K}
-    d = Dict{K,Int}()
-    for (k, r) in need; d[k] = o + 1 - first(r); o += length(r); end
-    d
-end
-# table of f(k, g) over the groups g of every key k
-function _kq_fill!(f::F, buf::WideVector, offset::Dict{K,Int}, need::Dict{K,UnitRange{Int}}, ntasks::Int) where {F,K}
-    ks = collect(keys(need)); next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:ntasks
-        Threads.@spawn while (i = Threads.atomic_add!(next, 1)) <= length(ks)
-            k = ks[i]
-            for g in need[k]; storegroup!(buf, f(k, g), offset[k] + g); end
-        end
-    end
+"The sums with the nodes counted from n nodes later on, and the sum of two such sums."
+_kq_shift(a::_KQSums{L}, n::Int) where {L} = n == 0 ? a :
+    _KQSums{L}(a.top, a.s0, _carry(k -> (@inline; a.s1[k] - n * Int128(a.s0[k])), Val(L)), _carry(k -> (@inline; a.s2[k] - 2n * Int128(a.s1[k]) + n^2 * Int128(a.s0[k])), Val(L)), a.ev)
+_kq_plus(a::_KQSums{L}, b::_KQSums{L}) where {L} = (add(x, y) = _carry(k -> (@inline; Int128(x[k]) + y[k]), Val(L)); _KQSums{L}(a.top, add(a.s0, b.s0), add(a.s1, b.s1), add(a.s2, b.s2), add(a.ev, b.ev)))
+"f(t, r) for the numbers 1:n in ranges r of `chunk` numbers, by at most `ntasks` tasks t."
+function _kq_tasks(f::F, n::Int, chunk::Int, ntasks::Int) where {F}
+    next = Threads.Atomic{Int}(1); go(t) = while (i = Threads.atomic_add!(next, chunk)) <= n; f(t, i:min(i + chunk - 1, n)); end
+    nt = min(ntasks, cld(n, chunk))
+    nt <= 1 ? go(1) : (@sync for t in 1:nt; Threads.@spawn go(t); end)
+    nothing
 end
 
 # =============================================================================
@@ -834,7 +836,8 @@ end
 """
     prefetch_kernels!(ctx, st, todo, ntasks) -> number of kernels computed
 
-Compute the kernels `todo`, a list of (key, (κ, Nu, Nv, Nw, ρu, ρv, ρw)), with `ntasks` tasks into `st`. Quadrature is batched per table.
+Compute the kernels `todo`, a list of (key, (κ, Nu, Nv, Nw, ρu, ρv, ρw)), with `ntasks` tasks into `st`. Quadrature is batched per table, several
+tables side by side.
 """
 function prefetch_kernels!(ctx::IntegralContext{T}, st, todo::Vector, ntasks::Int) where {T}
     if ctx.engine isa KernelQuadrature
@@ -842,46 +845,47 @@ function prefetch_kernels!(ctx::IntegralContext{T}, st, todo::Vector, ntasks::In
         for kv in todo
             push!(get!(() -> eltype(todo)[], groups, (Float64(kv[2][5]), Float64(kv[2][6]), Float64(kv[2][7]))), kv)
         end
-        work = Ref{Any}(nothing)
-        for g in values(groups)
-            # The step level depends mostly on the pole order m: try a few kernels per m at level 0 and start the rest at the
-            # expected level; kernels not accepted are redone together at a finer level chosen from the error estimate
-            msum(kv) = kv[2][2] + kv[2][3] + kv[2][4]
-            sort!(g; by=first)                    # choice of trial kernels independent of thread order (deterministic)
-            bym = Dict{Int,Vector{eltype(g)}}()
-            for kv in g; push!(get!(() -> eltype(g)[], bym, msum(kv)), kv); end
-            sample = eltype(g)[]; rest = eltype(g)[]
-            for v in values(bym), (i, kv) in enumerate(v)
-                push!(i in round.(Int, range(1, length(v); length=min(4, length(v)))) ? sample : rest, kv)
-            end
-            qm = Dict{Int,Int}()
-            pending = Dict{Int,Vector{eltype(g)}}()
-            for (kv, q2) in _kernels_batch!(st, ctx.engine, sample, ctx.cw, ntasks, 0, ctx.cu, work)
-                qm[msum(kv)] = max(get(qm, msum(kv), 0), q2)
-                push!(get!(() -> eltype(g)[], pending, q2), kv)
-            end
-            for kv in rest; push!(get!(() -> eltype(g)[], pending, get(qm, msum(kv), 0)), kv); end
-            while !isempty(pending)
-                q = minimum(keys(pending)); its = pop!(pending, q)
-                sort!(its; by=kv -> kv[2][2] + kv[2][3] + kv[2][4], rev=true)
-                for (kv, q2) in _kernels_batch!(st, ctx.engine, its, ctx.cw, ntasks, q, ctx.cu, work)
-                    push!(get!(() -> eltype(g)[], pending, q2), kv)
-                end
-            end
+        gs = sort!(collect(values(groups)); by=length, rev=true)
+        # tables side by side; the tasks that find none left help with the last ones
+        left = Threads.Atomic{Int}(length(gs)); works = [Ref{Any}(nothing) for _ in 1:ntasks]
+        _kq_tasks(length(gs), 1, ntasks) do t, is
+            for i in is; _prefetch_table!(ctx, st, gs[i], () -> cld(ntasks, clamp(left[], 1, ntasks)), works[t]); Threads.atomic_sub!(left, 1); end
         end
         return length(todo)
     end
     sort!(todo; by=kv -> kv[2][2] + kv[2][3] + kv[2][4], rev=true)
-    next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:ntasks
-        Threads.@spawn while true
-            i = Threads.atomic_add!(next, 1)
-            i > length(todo) && break
+    _kq_tasks(length(todo), 1, ntasks) do _, is
+        for i in is
             key, (κ, Nu, Nv, Nw, ρu, ρv, ρw) = todo[i]
             _store_put!(st, key, kernels(ctx.engine, T, κ, Nu, Nv, Nw, ρu, ρv, ρw, ctx.cw, ctx.cu))
         end
     end
     length(todo)
+end
+"The kernels g of one (ρu, ρv, ρw), each batch with tasks() tasks."
+function _prefetch_table!(ctx::IntegralContext, st, g::Vector{KV}, tasks::F, work::Ref{Any}) where {KV,F}
+    # The step level depends mostly on the pole order m: try a few kernels per m at level 0 and start the rest at the
+    # expected level; kernels not accepted are redone together at a finer level chosen from the error estimate
+    msum(kv) = kv[2][2] + kv[2][3] + kv[2][4]
+    sort!(g; by=first)                            # choice of trial kernels independent of thread order (deterministic)
+    bym = Dict{Int,Vector{KV}}()
+    for kv in g; push!(get!(() -> KV[], bym, msum(kv)), kv); end
+    sample = KV[]; rest = KV[]
+    for v in values(bym), (i, kv) in enumerate(v)
+        push!(i in round.(Int, range(1, length(v); length=min(4, length(v)))) ? sample : rest, kv)
+    end
+    qm = Dict{Int,Int}(); pending = Dict{Int,Vector{KV}}()
+    for (kv, q2) in _kernels_batch!(st, ctx.engine, sample, ctx.cw, tasks(), 0, ctx.cu, work)
+        qm[msum(kv)] = max(get(qm, msum(kv), 0), q2)
+        push!(get!(() -> KV[], pending, q2), kv)
+    end
+    for kv in rest; push!(get!(() -> KV[], pending, get(qm, msum(kv), 0)), kv); end
+    while !isempty(pending)
+        q = minimum(keys(pending)); its = pop!(pending, q)
+        for (kv, q2) in _kernels_batch!(st, ctx.engine, its, ctx.cw, tasks(), q, ctx.cu, work)
+            push!(get!(() -> KV[], pending, q2), kv)
+        end
+    end
 end
 
 "Expansion of (v+w)^A (u+w)^B (u+v)^C as (power p of u, q of v, r of w, coefficient)."
