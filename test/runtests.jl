@@ -5,7 +5,7 @@ using ThreeBodyFC: IntegralContext, ElementCache, element!, KernelQuadrature, Lo
 
 # On CI (single thread, time limit) only the fast test sets run; set THREEBODYFC_FULL_TESTS=true to run everything.
 const QUICK = get(ENV, "CI", "") == "true" && get(ENV, "THREEBODYFC_FULL_TESTS", "") != "true"
-const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) agrees with diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "Gaussian in r₁₂ (η) with α ≠ β", "gauss_table nodes are equally spaced (one rounded node left an error ∝ h)", "excited states without previous energies use the Cholesky path", "MPFR constants are computed before threads use them", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
+const QUICKSET = Set(["default sets (default_sets, theory_sets)", "stage_offsets (a stage per exponent set)", "spill = :HSL (out-of-core Cholesky) agrees with RAM up to rounding", "element integral identity σ = r₁ + r₂", "exact Float64 coefficients", "kernel quadrature (BigFloat step, range, refinement) and kernel prefetch", "assembly and solve with packed BigFloat (SymPacked)", "exchange symmetrization in packed storage (from representative rows only)", "normalization while filling (dscale) agrees with diagonal_normalize", "angular weights for L ≥ 1 (Angular.angular_weight)", "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)", "mirror pairs for L ≥ 1 by partial waves give the same E as the monomial path", "coalescence expansion with non-binary exponents (exact κ)", "unnatural parity (He 2p² ³Pᵉ, unnatural=true)", "integer monomial coefficients (BigInt beyond Int128)", "excited states do not pick up lower states (pseudo-states above the Ps⁻ threshold)", "integral constants follow the working precision", "Gaussian in r₁₂ (η)", "Gaussian in r₁₂ (η) with α ≠ β", "gauss_table nodes are equally spaced (one rounded node left an error ∝ h)", "excited states without previous energies use the Cholesky path", "MPFR constants are computed before threads use them", "too few iterations: the iteration goes on from its last vector", "seed component hint for molecules with L ≥ 2", "quadrature working type from the coefficient magnitudes", "Bethe logarithm stops on non-binary exponents of ψ₀ or intermediate states", "rational dmin slope (lower bound −⌈q n⌉ at stage n)", "drop_exact keeps the space for βσ ≠ 0 (expansion in σ)", "σ = r₁ + w₂ r₂ (LogVariable(; w2)): symmetry of H and unchanged default", "auto_w2 (choose w₂ by the stage energy)", "w2_rule (rule of thumb for w₂)", "kernel quadrature peak (_kq_range bisection + window) equals a full scan", "local order _local_order", "localization _peak_power", "gauss_legendre01 terminates above 1086 bits"])
 # THREEBODYFC_TEST_PART="k/n" runs only every n-th test set starting from the k-th (to run the suite in n processes).
 const PART = Tuple(parse.(Int, split(get(ENV, "THREEBODYFC_TEST_PART", "1/1"), "/")))
 const NTS = Ref(0)
@@ -649,6 +649,9 @@ end
         @test all(b[n].solution.iterations <= a[n].solution.iterations for n in 3:5)
         @test any(b[n].solution.iterations < a[n].solution.iterations for n in 3:5)
         @test all(abs(b[n].E - a[n].E) <= 1e-6 * (a[n-2].E - a[n-1].E) for n in 3:5)
+        a, b = (run_fc(he, es; kw..., stages=1:4, nstates=3, solver=CholeskyInverseIteration(; ozaki_min=32, etol_rel=r)) for r in (0.0, 1e-6))
+        @test all(s -> s.method === :cholesky_lift, b[4].states[2:3]) && all(b[4].states[k].iterations < a[4].states[k].iterations for k in 2:3)
+        @test all(abs(b[4].states[k].E - a[4].states[k].E) <= 1e-6 * (a[2].states[k].E - a[3].states[k].E) for k in 2:3)
     end
 end
 
@@ -682,7 +685,7 @@ end
             @test all(b[n].basis[1:length(b[n-1].basis)] == b[n-1].basis for n in 2:5)
             @test [s.basis for s in a] == [s.basis for s in b]
             @test a[1].E == b[1].E && a[2].E == b[2].E
-            @test occursin("factor_reused=$(length(b[2].basis))", b[3].solution.note)
+            @test !occursin("factor_reused", b[3].solution.note)          # the shift moved at stage 2: its factor is not handed on
             @test !occursin("factor_reused", b[4].solution.note)
             @test occursin("factor_reused=$(length(b[4].basis))", b[5].solution.note)
             @test all(abs(b[n].E - a[n].E) <= 100 * max(a[n].solution.residual, b[n].solution.residual) * abs(a[n].E) for n in 3:5)
@@ -1049,9 +1052,9 @@ end
     end
     a0 = 402.1373167037964; mu = ThreeBody(("206.768262", "1.0", "7294.2996"), coulomb(-1, -1, 2))
     esm = ExponentSets([a0, a0], [1.9997262954711914, 0.9998626708984375], [0.0, 0.0])
-    a, b = (run_fc(mu, esm; stages=1:3, T=WideFloat{8}, logvar=LogVariable(0.0; w2=0.25), rule=FCRule(dedup=false), auto_precision=false, io=devnull,
+    a, b = (run_fc(mu, esm; stages=1:5, T=WideFloat{8}, logvar=LogVariable(0.0; w2=0.25), rule=FCRule(dedup=false), auto_precision=false, io=devnull,
                    solver=CholeskyInverseIteration(ozaki_min=64), reuse_factor=ru) for ru in (false, true))
-    @test occursin("factor_reused=$(length(b[2].basis))", b[3].solution.note) && !occursin("factor_reused", a[3].solution.note)
+    @test occursin("factor_reused=$(length(b[4].basis))", b[5].solution.note) && !any(occursin("factor_reused", x.solution.note) for x in a)
     @test all(abs(x.E - y.E) <= 100 * max(x.solution.residual, y.solution.residual) * abs(x.E) for (x, y) in zip(a, b))
 end
 
@@ -1326,7 +1329,8 @@ end
 @ts "the precision is raised to the wide types" begin
     R = ThreeBodyFC._raised_type
     @test (R(Float64x4, 256), R(Wide256, 320), R(Wide256, 521), R(Wide512, 1024), R(Wide1024, 2048), R(BigFloat, 512)) ==
-          (Wide256, Wide512, Wide512, Wide1024, BigFloat, BigFloat)
+          (Wide256, WideFloat{8}, Wide512, Wide1024, BigFloat, BigFloat)
+    @test [ThreeBodyFC._raised_name(W, 0) for W in ThreeBodyFC._WIDE_STEPS] == ["Wide256", "Wide364", "Wide512", "Wide676", "Wide1024"]
     # nearly equal sets: Wide256 fails at stage 4, which is solved again in Wide512
     sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); b = [1.75, 1.7578125, 1.765625]; io = IOBuffer(); d = mktempdir()
     es = ExponentSets(b, copy(b), [0.0, 0.0078125, 0.015625])
@@ -1338,6 +1342,21 @@ end
     @test isdir(joinpath(d, "Wide512")) && eltype(wf.c) == Wide512
     v = expectation(sys, wf, [TotalEnergy()])[1]            # in the digits of the run, not of precision(BigFloat)
     @test v isa BigFloat && precision(v) == precision(Wide512) && abs(v - BigFloat(wf.E; precision=521)) < 1e-90
+end
+
+@ts "too few iterations: the iteration goes on from its last vector" begin
+    si = ThreeBodyFC.lowest_eig_si; M = 40
+    H = Matrix{T}(ThreeBodyFC.Diagonal(T[k == 1 ? 1 : 1 + T(k) / 10 for k in 1:M])) .+ T(1) / 1000; S = T[i == j for i in 1:M, j in 1:M]
+    kw = (; chol! = ThreeBodyFC.chol_lower_persist!, maxit=6, rounds=2)
+    a = si(H, S, T(-20); kw...); b = ThreeBodyFC._lowest(H, S, T(-20); kw...); c = si(H, S, T(0); maxit=300)
+    @test !a[4] && b[4] && c[4] && b[3] > a[3]
+    @test abs(b[1] - c[1]) < 1e-70
+end
+
+@ts "seed component hint for molecules with L ≥ 2" begin
+    es = binary_exponents(ExponentSets([0.7], [0.7], [0.0])); hint(m, L; kw...) = (io = IOBuffer();
+        run_fc(ThreeBody((m, m, "1"), coulomb(1, 1, -1)), es; stages=1:1, L=L, symmetry=Exchange(iseven(L) ? 1 : -1), io=io, kw...); occursin("seed_components=0:$L", String(take!(io))))
+    @test hint("1836.152673426", 2) && !hint("1836.152673426", 2; seed_components=0:2) && !hint("1836.152673426", 1) && !hint("1", 2)
 end
 
 @ts "tables with a Gaussian: slow decay, large α − β" begin

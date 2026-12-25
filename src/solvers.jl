@@ -42,7 +42,7 @@ end
   `chol_lower_crt_left!`, or right-looking `chol_lower_ozaki!` if memory is short); below it the persistent-worker `chol_lower_persist!`. `typemax(Int)` disables it.
 - `factor_S = false`: with the previous stage's energy, skip the Cholesky of S (only used to check positive definiteness and
   to estimate its smallest eigenvalue `smin`, which then becomes NaN). E and the wave function are unchanged.
-- `etol_rel = r > 0`: with the previous stage's energy, stop the inverse iteration once the change of E is below r·δ0
+- `etol_rel = r > 0`: with the previous stage's energy, stop the inverse iteration (excited states too) once the change of E is below r·δ0
   (δ0 = decrease of E at the previous stage; `etol` of `lowest_eig_si`). The default 0 iterates the vector to eps.
 """
 Base.@kwdef struct CholeskyInverseIteration <: Solver
@@ -274,21 +274,22 @@ function solve_excited(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::Abs
         work === nothing && (work = _work_like(S, ooc))
         δ = δ0 === nothing || !(δ0 > 0) ? 1e-6 : 2 * Float64(δ0)
         why = "shift_not_below_E$k"
+        tol = max(s.restol, sqrt(Float64(eps(T))))
+        etol = s.etol_rel > 0 && δ0 !== nothing && δ0 > 0 ? T(s.etol_rel * Float64(δ0)) : nothing
         for _ in 1:6
             σ = T(σ0) - T(δ)
             # Put the lifted eigenvalues E_m + c above the target E_k (≤ σ0); c > σ0 − E₁ lifts all of them above σ0.
             # (Choosing c from the distance to σ lets a lifted ground state come closer to σ than E_k when σ is lowered.)
             c = 3 * abs(T(σ0) - E1) + 3 * abs(T(σ0) - σ) + abs(σ) / 1000
-            r = lowest_eig_si(H, S, σ; chol! = chol!, maxit=s.maxit, rounds=_REFINE_ROUNDS, work=work, lift=(X, c))
+            r = _lowest(H, S, σ; chol! = chol!, maxit=s.maxit, rounds=_REFINE_ROUNDS, work=work, lift=(X, c), etol=etol, etol_dx=1e-3 * tol)
             if r !== nothing
                 E, x, nit, conv = r
                 res = _residual(H, S, E, x)
-                tol = max(s.restol, sqrt(Float64(eps(T))))
-                ov = maximum(abs, X' * symv!(similar(x), S, x))     # overlap with the lower states (rounding level if lifted)
-                if conv && res < tol && ov < sqrt(Float64(eps(T)))
+                ov = maximum(abs, X' * symv!(similar(x), S, x))     # overlap with the lower states (rounding level if lifted); E changes by its square
+                if conv && res < tol && ov < tol
                     return Solution{T}(E=E, c=x, method=:cholesky_lift, residual=res, converged=true, iterations=nit)
                 end
-                why = !conv ? "not_converged(nit=$nit)" : ov >= sqrt(Float64(eps(T))) ? "overlap_with_lower=$(round(Float64(ov); sigdigits=3))" :
+                why = !conv ? "not_converged(nit=$nit)" : ov >= tol ? "overlap_with_lower=$(round(Float64(ov); sigdigits=3))" :
                       "residual=$(round(res; sigdigits=3))"
                 break
             end
@@ -331,6 +332,22 @@ _packed_like(S::WidePacked{D}; kw...) where {D} = WidePacked{D}(size(S, 1); kw..
 _work_like(S::AbstractMatrix, ooc=nothing) = fresh(S)
 
 const _REFINE_ROUNDS = 6
+const _RESTARTS = 4
+
+"""
+`lowest_eig_si`, continued from its last vector and shift (at most `_RESTARTS` times) if only the number of iterations ran out:
+more bits do not make the iteration converge faster, and raising the precision assembles the matrices again.
+"""
+function _lowest(H, S, σ; kw...)
+    r = lowest_eig_si(H, S, σ; kw...)
+    for _ in 1:_RESTARTS
+        (r === nothing || r[4] || !isfinite(r[1])) && break
+        q = lowest_eig_si(H, S, r[5]; kw..., x0=r[2])
+        q === nothing && break
+        r = (q[1], q[2], r[3] + q[3], q[4], q[5])
+    end
+    r
+end
 
 "Cholesky factor of P − σI, or nothing if not positive definite."
 function _shifted_chol(P::Matrix{T}, σ, chol!) where {T}
@@ -389,12 +406,12 @@ function _solve_chol(H::AbstractMatrix{T}, S::AbstractMatrix{T}, σ0, maxit, oz:
         if reuse !== nothing && typeof(reuse.L) === typeof(L) && _same_prec(reuse.L, L) && size(reuse.L, 1) < size(L, 1)
             m = size(reuse.L, 1); first = Ref(true)
             chr!(A) = first[] ? (first[] = false; copy_leading!(A, reuse.L); chol!(A; done=m)) : chol!(A)
-            r = lowest_eig_si(H, S, reuse.σ; chol! = chr!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
+            r = _lowest(H, S, reuse.σ; chol! = chr!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
             σr = reuse.σ; reuse = nothing
             r === nothing || (_keep!(r, m, σr); return (r[1], r[2], r[3], r[4], smin, pr === nothing ? nothing : pr[], m))
         end
         for _ in 1:6
-            r = lowest_eig_si(H, S, T(σ0) - T(δ); chol! = chol!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
+            r = _lowest(H, S, T(σ0) - T(δ); chol! = chol!, maxit=maxit, rounds=_REFINE_ROUNDS, work=L, etol=etol, etol_dx=1e-3 * restol, prods=pr)
             r === nothing || (_keep!(r, 0, T(σ0) - T(δ)); return (r[1], r[2], r[3], r[4], smin, pr === nothing ? nothing : pr[], 0))
             δ *= 100
         end

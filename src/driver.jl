@@ -89,6 +89,8 @@ end
 # Seed components: Exchange adds the mirror a ↔ L−a itself, so a = 0 only; without symmetrization a = 0 and L (`_maxcomp`)
 _seed_comps(::Symmetry, L) = 0:0
 _seed_comps(::NoSymmetry, L) = unique([0, L])
+"Two particles much heavier than the third, or Gaussian factors in r₁₂: components beyond the default ones matter for L ≥ 2 (hint only)."
+_molecular(sys, es) = _gaussian(es) || (m = sort([Float64(_big(() -> exact(BigFloat, x))) for x in sys.masses]); m[2] > 50 * m[1])
 function _stage_basis(rule, hd, es, gen, n, symmetry)
     n == 0 && return gen, symmetrize_basis(symmetry, gen, es, _maxcomp(hd))
     b = symmetrize_basis(symmetry, next_stage(rule, hd, es, gen, n; parity=_parity(symmetry)), es, _maxcomp(hd))
@@ -114,8 +116,8 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   unchanged; `StageResult.nexact` counts them). When the smallest eigenvalue of S (`r.solution.smin`) approaches eps·M of
   the working precision, the near dependence will exhaust the working precision at the next stage.
 - `auto_precision = true`: instead of warning, re-solve the remaining stages, kernels included, in more bits (extrapolated from λmin):
-  in `Wide512` or `Wide1024`, or in BigFloat above that or with `T = BigFloat`. The working precision does not change the result, so this
-  is automatic. Bits are capped at `max_bits` (1024 by default); a stage that fails at the cap stops the run.
+  in the first of 364, 512, 676 and 1024 bits that suffices for the next three stages, or in BigFloat above that or with
+  `T = BigFloat`. The working precision does not change the result, so this is automatic. Bits are capped at `max_bits` (1024 by default); a stage that fails at the cap stops the run.
 - `jump_ratio`: if E suddenly drops by more than this multiple of the previous decrease, a spurious eigenvalue is suspected
   and the stage is re-solved once with twice the bits; if that gives the same, the run stops.
 - `max_mem_gb`: stages whose matrices (about `_MEM_FACTOR` = 2.2 × M² elements) would exceed it are not assembled.
@@ -208,6 +210,8 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         nstates > 1 && println(h, "nstates=", nstates)
         L > 0 && println(h, "L=", L, unnatural ? " (unnatural parity, components 𝒴_a = (z₁u₂ − z₂u₁) u₁^a u₂^{L−1−a}, a = 0..L−1)" :
                                        " (natural parity, components 𝒴_a = u₁^a u₂^{L−a}, a = 0..L)")
+        L >= 2 && !unnatural && seed_components === nothing && _molecular(sys, es) &&
+            println(h, "  hint: only the seed components a = ", join(_seed_comps(symmetry, L), ", "), " are used; for molecules with L ≥ 2 `seed_components=0:$L` usually converges much faster")
         th isa Thresholds && describe(h, th)
         outdir === nothing || println(h, "outdir=", outdir, " checkpoint=", checkpoint, " resume=", resume)
         spill === :none || (spill === :auto && !canspill) || println(h, "spill=", spill, " spill_dir=", spill_dir, " spill_evict=", spill_evict,
@@ -461,7 +465,11 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         exfail && println(io, "stage n=$n: excited states failed (", join([x.note for x in sols[2:end] if x.method === :excited_failed], "; "), "); raising the precision from this stage")
         hit = (chol && sol.method !== :cholesky) || suspicious || exfail
         rest = [m for m in stages if hit ? m >= n : m > n]
-        wall = suspicious || exfail || (chol && _precision_wall(sol, sminprev, T, n, Msolve, drop_exact; warn=!auto_precision || isempty(rest), engine=ctx.engine))
+        # excited states lose digits first: their residuals grow about as 1/λmin(S); raise before the stage where they would miss `restol`
+        exnear = canraise && !hit && nstates > 1 && chol && isfinite(sminprev) && sminprev > sol.smin > 0 &&
+                 solver.etol_rel == 0 && maximum(x -> x.residual, sols) * (sminprev / sol.smin) >= max(solver.restol, sqrt(Float64(eps(T))))
+        exnear && !isempty(rest) && println(io, "stage n=$n: the excited states would run out of digits at the next stage")
+        wall = suspicious || exfail || exnear || (chol && _precision_wall(sol, sminprev, T, n, Msolve, drop_exact; warn=!auto_precision || isempty(rest), engine=ctx.engine))
         # stop: the stage failed and the precision cannot be raised, or E stays suspicious after raising it
         if (sol.method === :cholesky_failed && !canraise) || (suspicious && (n == _retry_stage || !canraise))
             iswarm || pop!(results)
@@ -480,26 +488,31 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         end
         if auto_precision && wall && !isempty(rest) && canraise
             cur = curbits
-            if hit
+            # failed excited states on a factored S: the extrapolated bits first; if this stage fails again (_retry_stage = −n), twice the bits
+            guess = exfail && !suspicious && sol.method === :cholesky && isfinite(sol.smin) && _retry_stage != -n
+            double = hit && !guess
+            if double
                 λlast = NaN
                 bits = T <: WideFloat ? 64 * (2cur ÷ 65) : 64 * ceil(Int, 2cur / 64)      # 261, 521 → 512, 1024
             else
                 ratio = isfinite(sminprev) && sminprev > sol.smin ? sol.smin / sminprev : 1e-11
-                λlast = sol.smin * ratio^(maximum(rest) - n)
+                # at most three stages ahead: the next wall is announced in time, and stages far ahead may not be reached
+                nlast = max(minimum(rest), min(maximum(rest), n + 3))
+                λlast = sol.smin * ratio^(nlast - n)
                 digits = -log10(λlast) + log10(8 * Msolve) + 20
                 step = T === BigFloat ? 64 : 1
                 bits = max(step * ceil(Int, digits * log2(10) / step), cur + 64)
             end
             if bits > max_bits
                 println(io, "  estimated $bits bits exceed max_bits=$max_bits; using $max_bits",
-                        hit ? "" : " (stage n=$(maximum(rest)) is not expected to be reached)")
+                        double ? "" : " (stage n=$nlast is not expected to be reached)")
                 bits = max_bits
             end
             hit && !iswarm && pop!(results)
-            println(io, "raising the precision: stages n=$(join(rest, ",")) in ", _raised_label(_raised_type(T, bits), bits), " (", hit ? "wall hit at this stage, doubling the bits)" : "extrapolated smallest eigenvalue of S $(@sprintf("%.1e", λlast)))")
+            println(io, "raising the precision: stages n=$(join(rest, ",")) in ", _raised_label(_raised_type(T, bits), bits), " (", double ? "wall hit at this stage, doubling the bits)" : "smallest eigenvalue of S at stage n=$nlast about $(@sprintf("%.1e", λlast)))")
             logvar.split && println(io, "  note: the angular grid of the split log variable is validated to 1e-63")
             flush(io)
-            more = _rerun(rest, bits, hit ? n : 0)
+            more = _rerun(rest, bits, double ? n : hit ? -n : 0)
             return StageResult[results; more]
         end
         sminprev = sol.smin
@@ -566,11 +579,16 @@ function _magnitude_probe(hd, ctx, es, basis::Vector{Key}, ntasks::Int)
 end
 
 """
-Type with at least `bits` bits that replaces the working type T: `Wide256`, `Wide512`, `Wide1024`, above that BigFloat. T = BigFloat stays.
+Type with at least `bits` bits that replaces the working type T: the first of `_WIDE_STEPS` that is wide enough, above that BigFloat.
+T = BigFloat stays.
 """
-_raised_type(::Type{T}, bits::Integer) where {T} =
-    T === BigFloat || bits > precision(Wide1024) ? BigFloat : bits <= precision(Wide256) ? Wide256 : bits <= precision(Wide512) ? Wide512 : Wide1024
-_raised_name(::Type{WideFloat{D}}, _) where {D} = "Wide$(52(D - 1) - 4 * ((D - 1) ÷ 5))"         # Wide256, Wide512, Wide1024
+function _raised_type(::Type{T}, bits::Integer) where {T}
+    T === BigFloat && return BigFloat
+    for W in _WIDE_STEPS; bits <= precision(W) && return W; end
+    BigFloat
+end
+const _WIDE_STEPS = (Wide256, WideFloat{8}, Wide512, WideFloat{14}, Wide1024)      # 261, 365, 521, 677, 1041 bits
+_raised_name(::Type{W}, _) where {W<:WideFloat} = W === Wide256 ? "Wide256" : W === Wide512 ? "Wide512" : W === Wide1024 ? "Wide1024" : "Wide$(precision(W) - 1)"
 _raised_name(::Type{BigFloat}, bits) = "bigfloat_$bits"
 _raised_label(::Type{Tn}, bits) where {Tn} = Tn === BigFloat ? "BigFloat $bits bits (about $(floor(Int, bits * log10(2))) digits)" :
     "$(_raised_name(Tn, bits)) (about $(floor(Int, precision(Tn) * log10(2))) digits)"

@@ -67,7 +67,7 @@ end
 Wave function of stage n: basis keys, exponent sets, coefficients c on the raw basis, E, particle order `order` and total
 angular momentum `L`. ψ = Σ_i c_i r₁^A r₂^B r₁₂^C σ^d (ln σ)^j exp(−α_k r₁ − β_k r₂ − γ_k r₁₂) in internal distances; internal
 particle a is input particle `order[a]`. Stages re-solved at higher precision (`auto_precision`) are searched in
-`outdir/Wide512/`, `outdir/Wide1024/` or `outdir/bigfloat_<bits>/`. With `nstates > 1`, `state = k` reads the k-th state from the bottom.
+`outdir/Wide<bits>/` or `outdir/bigfloat_<bits>/`. With `nstates > 1`, `state = k` reads the k-th state from the bottom.
 """
 function load_wavefunction(outdir, n; state::Int=1)
     kind = state == 1 ? "wf" : "wf$state"

@@ -6,7 +6,7 @@
 
 High-precision variational energies of three-body Coulomb systems (He, H⁻, Ps⁻, muonic molecules, …) by the free complement (FC)
 method. Given masses and charges, the basis is generated stage by stage and solved in extended precision (`Wide256`, 78 digits, by
-default); the precision is raised automatically (`Wide512`, `Wide1024`) when the basis becomes nearly dependent. The dense linear algebra uses
+default); the precision is raised automatically (364, 512, 676, 1024 bits) when the basis becomes nearly dependent. The dense linear algebra uses
 [HighPrecisionLinearAlgebra.jl](https://github.com/JuliaFewBody/HighPrecisionLinearAlgebra.jl).
 
 ## Quick Start
