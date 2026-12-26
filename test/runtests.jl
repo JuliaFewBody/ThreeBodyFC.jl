@@ -530,7 +530,7 @@ end
         run_fc(he, es; stages=3:3, symmetry=Exchange(+1), io=devnull, T=BigFloat, auto_precision=false, outdir=d)
         wf = load_wavefunction(d, 3)
         e2 = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ)); basis = ThreeBodyFC.Observables._key7.(wf.basis)
-        ψ, _ = ThreeBodyFC.Observables._coalescence(basis, e2, wf.c, 2, 0.0, false)
+        ψ = ThreeBodyFC.Observables._coalescence(basis, e2, wf.c, 2, 0.0, false)[1][1]
         r = big(3) // 7
         g = sum(a * r^p * log(r)^q * exp(-κ * r) for ((p, q, κ, _), a) in ψ)
         direct = sum(BigFloat(wf.c[i]) * (t[2] == 0 ? r^t[1] * r^t[3] * r^t[4] * log(r)^t[5] * exp(-(BigFloat(e2.α[t[6]]) + BigFloat(e2.γ[t[6]])) * r) : big(0))

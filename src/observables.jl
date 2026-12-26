@@ -191,30 +191,29 @@ function _gauss_moments(κ::BigFloat, η::BigFloat, Nmax::Int, Jmax::Int)
     end
 end
 
-"One-dimensional ⟨a|b⟩: Σ a_x b_y G(2 + p_x + p_y + shift, q_x + q_y, κ_x + κ_y, η_x + η_y) (r² is the 3D volume element at coalescence; shift is the power of the angular weight)."
-function _pair_sum(a::Dict{_CKey,BigFloat}, b::Dict{_CKey,BigFloat}; shift::Int=0)
-    Jmax = maximum(k[2] for k in keys(a); init=0) + maximum(k[2] for k in keys(b); init=0)
-    ζ = [k >= 2 ? (z = BigFloat(); ccall((:mpfr_zeta_ui, :libmpfr), Cint, (Ref{BigFloat}, Culong, Int32), z, k, 0); z) : BigFloat(0)
-         for k in 1:max(Jmax, 1)]
-    memo = Dict{Tuple{Int,Int,BigFloat},BigFloat}()
-    gm = Dict{Tuple{BigFloat,BigFloat},Matrix{BigFloat}}()
-    Nmax = 2 + shift + maximum(k[1] for k in keys(a); init=0) + maximum(k[1] for k in keys(b); init=0)
+"G(N, J, κ, η) of every sum of two of the (κ, η) in `exps`, as (κ, η) → matrix [N+1, J+1] for N ≤ Nmax, J ≤ Jmax."
+function _line_integrals(exps, Nmax::Int, Jmax::Int)
+    sums = unique((a[1] + b[1], a[2] + b[2]) for a in exps for b in exps); tabs = Vector{Matrix{BigFloat}}(undef, length(sums))
+    ζ = [k >= 2 ? (z = BigFloat(); ccall((:mpfr_zeta_ui, :libmpfr), Cint, (Ref{BigFloat}, Culong, Int32), z, k, 0); z) : BigFloat(0) for k in 1:max(Jmax, 1)]
+    Threads.@threads :dynamic for i in eachindex(sums)
+        local κ, η = sums[i]
+        tabs[i] = iszero(η) ? [_gint(N, J, κ, ζ) for N in 0:Nmax, J in 0:Jmax] : _gauss_moments(κ, η, Nmax, Jmax)
+    end
+    Dict(zip(sums, tabs))
+end
+
+"One-dimensional ⟨a|b⟩: Σ a_x b_y G(2 + p_x + p_y + shift, q_x + q_y, κ_x + κ_y, η_x + η_y) (r² is the 3D volume element at coalescence; shift is the power of the angular weight for L ≥ 1)."
+function _pair_sum(a::Dict{_CKey,BigFloat}, b::Dict{_CKey,BigFloat}, G; shift::Int=0)
     acc = BigFloat(0)
     for ((p1, q1, k1, η1), x) in a, ((p2, q2, k2, η2), y) in b
-        N = 2 + p1 + p2 + shift; J = q1 + q2; κ = k1 + k2; η = η1 + η2
-        G = if iszero(η)
-            get!(() -> _gint(N, J, κ, ζ), memo, (N, J, κ))
-        else
-            N >= 0 || throw(ArgumentError("∫ r^$N … diverges"))
-            get!(() -> _gauss_moments(κ, η, Nmax, Jmax), gm, (κ, η))[N+1, J+1]
-        end
-        acc += x * y * G
+        N = 2 + p1 + p2 + shift; N >= 0 || throw(ArgumentError("∫ r^$N … diverges"))
+        acc += x * y * G[(k1 + k2, η1 + η2)][N+1, q1+q2+1]
     end
     acc
 end
 
 "One-dimensional expansions of ψ and ∂ψ/∂r_d on the coalescence line of internal distance d."
-function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::Bool; derivative::Bool=false, ncomp::Int=1, comps::Bool=ncomp > 1, w2::Float64=1.0)
+function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::Bool; derivative::Bool=false, ncomp::Int=1, w2::Float64=1.0)
     isone(w2) || throw(ArgumentError("coalescence quantities (Delta, Cusp) require w₂ = 1"))
     ψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]          # per component a (one for L = 0)
     dψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]
@@ -243,31 +242,31 @@ function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::
             end
         end
     end
-    comps ? (ψs, dψs) : (ψs[1], dψs[1])
+    ψs, dψs
 end
 
-# Value of δ or the cusp for one state; S = ⟨ψ|ψ⟩ in the element measure. With the components f_a of ψ on the line where the two particles meet,
-# ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² S) (the elements drop 8π²; for L ≥ 1 averaged over M, the factors 1/(2L+1) cancel). Only the terms of the angular
-# weight W_ac with power 0 in the distance of the pair survive; all vanish for unnatural parity. For the cusp the derivatives of the angular part
-# vanish in the spherical average around the line.
-function _coalescence_value(op::_Coalescence, wf, basis, es::ExponentSets, hd::HamiltonianData, π, logvar::LogVariable, S)
+# Values of δ or the cusp for all states; S = ⟨ψ|ψ⟩ of each in the element measure. With the components f_a of ψ on the line where the two particles
+# meet, ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² S) (the elements drop 8π²; for L ≥ 1 averaged over M, the factors 1/(2L+1) cancel). Only the terms of the
+# angular weight W_ac with power 0 in the distance of the pair survive; all vanish for unnatural parity. For the cusp the derivatives of the angular
+# part vanish in the spherical average around the line.
+function _coalescence_values(op::_Coalescence, wfs, basis, es::ExponentSets, hd::HamiltonianData, π, logvar::LogVariable, S)
     L = hd.L; d = findfirst(==(findfirst(==(op.pair), _PAIR_PARTICLES)), _distance_map(π))          # input pair → internal distance
-    ncomp = L == 0 ? 1 : _maxcomp(hd) + 1
-    ψ, dψ = _coalescence(basis, es, wf.c, d, logvar.βσ, logvar.split; derivative=op isa Cusp, ncomp=ncomp, comps=true, w2=logvar.w2)
-    line(f, g) = begin                   # Σ_ac ∫ r² f_a g_c W_ac dr
-        s = BigFloat(0)
-        for a in 0:ncomp-1, c in 0:ncomp-1
-            (isempty(f[a+1]) || isempty(g[c+1])) && continue
-            for (pw, w) in (L == 0 ? (((0, 0, 0), 1),) : Angular.angular_weight(L, a, c; unnatural=hd.unnatural))
-                pw[d] == 0 && (s += BigFloat(w) * _pair_sum(f[a+1], g[c+1]; shift=sum(pw)))
-            end
-        end
-        s
+    ncomp = L == 0 ? 1 : _maxcomp(hd) + 1; nv = length(wfs); fs = Vector{NTuple{2,Vector{Dict{_CKey,BigFloat}}}}(undef, nv)
+    Threads.@threads :dynamic for n in 1:nv
+        fs[n] = _coalescence(basis, es, wfs[n].c, d, logvar.βσ, logvar.split; derivative=op isa Cusp, ncomp=ncomp, w2=logvar.w2)
     end
-    n = line(ψ, ψ)
-    op isa Delta && return n / (2 * BigFloat(Base.MathConstants.pi) * BigFloat(S))
-    L > 0 && iszero(n) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
-    line(ψ, dψ) / n
+    W = [(a, c, sum(pw), BigFloat(w)) for a in 0:ncomp-1 for c in 0:ncomp-1
+         for (pw, w) in (L == 0 ? [((0, 0, 0), 1)] : Angular.angular_weight(L, a, c; unnatural=hd.unnatural)) if pw[d] == 0]
+    ks = unique(k for f in fs for g in f for x in g for k in keys(x)); pmax, jmax = maximum(k -> k[1], ks; init=0), maximum(k -> k[2], ks; init=0)
+    G = _line_integrals(unique((k[3], k[4]) for k in ks), 2 + 2pmax + maximum(w -> w[3], W; init=0), 2jmax)
+    line(f, g) = sum((w * _pair_sum(f[a+1], g[c+1], G; shift=s) for (a, c, s, w) in W); init=BigFloat(0))      # Σ_ac ∫ r² f_a g_c W_ac dr
+    out = Vector{BigFloat}(undef, nv)
+    Threads.@threads :dynamic for n in 1:nv
+        local ψ, dψ = fs[n]; local x = line(ψ, ψ)
+        out[n] = op isa Delta ? x / (2 * BigFloat(Base.MathConstants.pi) * BigFloat(S[n])) : line(ψ, dψ) / x
+    end
+    L > 0 && any(isnan, out) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
+    out
 end
 
 """
@@ -321,8 +320,9 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
     for (k, o) in enumerate(table)
         O = _contract(g, c, j -> (@view tab.hterms[j][from[k, j]+1:from[k+1, j]]), ntasks); out[o] .= O ./ (norm .* norm')
     end
-    for o in setdiff(eachindex(ops), table), n in 1:nv; out[o][n, n] = _coalescence_value(ops[o], wfs[n], basis, es, hd, π, logvar, S[n, n]); end
-    out, [S[n, n] for n in 1:nv]
+    S = [S[n, n] for n in 1:nv]
+    for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, basis, es, hd, π, logvar, S)); out[o][n, n] = x; end
+    out, S
 end
 # Σ_j Σ_{(u, a) ∈ terms(j)} g[m, u] a c[n, j] for all m, n
 function _contract(g::Matrix{T}, c::Matrix{T}, terms::F, ntasks::Int) where {T,F}
