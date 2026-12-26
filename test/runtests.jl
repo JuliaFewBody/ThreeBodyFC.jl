@@ -553,6 +553,17 @@ end
     end
 end
 
+@ts "one-dimensional integrals with a Gaussian" begin
+    setprecision(BigFloat, 256) do
+        for (κ, η) in ((big"-68.75", big"4.5"), (big"-31.2", big"7.7"), (big"0.0", big"0.8"), (big"3.1", big"2.25"), (big"27.0", big"0.05"))
+            G = ThreeBodyFC.Observables._gauss_moments(κ, η, 12, 1)              # by quadrature; the recurrence and the error function are exact
+            @test all(abs(2η * G[N+2, 1] - N * G[N, 1] + κ * G[N+1, 1]) < 1e-55 * (N * G[N, 1] + abs(κ) * G[N+1, 1]) for N in 1:11)
+            @test abs(2η * G[2, 1] + κ * G[1, 1] - 1) < 1e-55 * max(1, abs(κ) * G[1, 1])
+            κ <= 0 && @test maximum(abs.(ThreeBodyFC.Observables._gauss_moments(κ, η, 12, 0)[:, 1] ./ G[:, 1] .- 1)) < 1e-55
+        end
+    end
+end
+
 @ts "δ with Gaussian bases and L ≥ 1 (H₂⁺, 1810.07929 Table II)" begin
     setprecision(BigFloat, 256) do
         sys = ThreeBody(("1836.15267389", "1836.15267389", "1"), coulomb(1, 1, -1))

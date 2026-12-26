@@ -170,15 +170,26 @@ function _gint(N::Int, J::Int, κ::BigFloat, ζ::Vector{BigFloat})
     F[J+1]
 end
 
+"G(N, 0, κ, η) for κ ≤ 0 as a matrix [N+1, 1]: G(0) = √(π/η)/2 · e^{z²} erfc(z), z = κ/(2√η), then 2η G(N+1) = N G(N−1) − κ G(N) (+1 for N = 0), where all terms are positive."
+function _gauss_moments_erfc(κ::BigFloat, η::BigFloat, Nmax::Int)
+    z = κ / (2sqrt(η)); e = BigFloat()
+    ccall((:mpfr_erfc, :libmpfr), Cint, (Ref{BigFloat}, Ref{BigFloat}, Int32), e, z, 0)
+    G = zeros(BigFloat, Nmax + 1, 1); G[1] = sqrt(BigFloat(π) / η) / 2 * exp(z^2) * e
+    Nmax >= 1 && (G[2] = (1 - κ * G[1]) / (2η))
+    for N in 1:Nmax-1; G[N+2] = (N * G[N] - κ * G[N+1]) / (2η); end
+    G
+end
+
 """
 G(N, J, κ, η) = ∫₀^∞ r^N (ln r)^J e^{−κr − ηr²} dr for terms where the r₁₂ Gaussian remains, for all N ≤ Nmax, J ≤ Jmax per (κ, η),
 by the half-line DE rule (r = s·exp(t − e^{−t})), halving the step until all entries change by less than 2^{−(bits − 16)}. κ may be negative (η > 0).
 """
 function _gauss_moments(κ::BigFloat, η::BigFloat, Nmax::Int, Jmax::Int)
+    Jmax == 0 && κ <= 0 && return _gauss_moments_erfc(κ, η, Nmax)
     s = max(-κ / (2η), inv(sqrt(η)), BigFloat(1) / 64)      # peak position or width
     tol = BigFloat(2)^(-(precision(BigFloat) - 16))
     function sweep(h)
-        G = zeros(BigFloat, Nmax + 1, Jmax + 1)
+        S = zeros(BigFloat, Nmax + 1, Jmax + 1)      # not G: that would be the variable of the enclosing function
         t = -BigFloat(7)
         while t <= 6
             e = exp(-t); x = s * exp(t - e); w = h * s * (1 + e) * exp(t - e) * exp(-(κ + η * x) * x)
@@ -186,13 +197,13 @@ function _gauss_moments(κ::BigFloat, η::BigFloat, Nmax::Int, Jmax::Int)
                 lx = log(x); xn = w
                 for N in 0:Nmax
                     lj = xn
-                    for J in 0:Jmax; G[N+1, J+1] += lj; lj *= lx; end
+                    for J in 0:Jmax; S[N+1, J+1] += lj; lj *= lx; end
                     xn *= x
                 end
             end
             t += h
         end
-        G
+        S
     end
     h = BigFloat(1) / 16; G = sweep(h)
     while true
