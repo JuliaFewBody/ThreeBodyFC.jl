@@ -21,7 +21,7 @@ import ..Integrals: describe
 using ..ThreeBodyFC: ThreeBody, PowerTerm, exact, inverse_masses, permute, _distance_map, _PAIR_PARTICLES,                 # the system
     ExponentSets, LogVariable, Key, Mono, Mono6, Poly, Poly6, _gaussian, _d1, _d2, _d12,                                   # the functions
     HamiltonianData, apply_H, kinetic_terms, _maxcomp,                                                                     # H on a function
-    close_exponent_sets!, _element_table, _element_table_direct, _compute_elements!, _index, _nshifts, _raised_type        # the element table
+    close_exponent_sets!, ElementTable, _element_table, _element_table_direct, _compute_elements!, _index, _nshifts, _raised_type        # the element table
 
 # keys of wave functions saved without components are 6-tuples (L = 0)
 _key7(t::NTuple{7,Int}) = t
@@ -45,8 +45,17 @@ struct DistancePower <: Observable
 end
 "Total energy H (the operator of `run_fc`; ⟨H⟩ reproduces the saved E)."
 struct TotalEnergy <: Observable end
-"Kinetic energy (including mass polarization)."
-struct KineticEnergy <: Observable end
+"""
+    KineticEnergy()
+    KineticEnergy(i)
+
+Kinetic energy T, or the part pᵢ²/2mᵢ of one particle (input numbering; positions from the center of mass). dE/d ln mᵢ = −⟨pᵢ²/2mᵢ⟩ gives the change
+of an energy with the masses.
+"""
+struct KineticEnergy <: Observable
+    particle::Int                        # 0: all
+    KineticEnergy(i::Integer=0) = i in 0:3 ? new(Int(i)) : throw(ArgumentError("particle $i"))
+end
 "Potential V (sum of the system terms)."
 struct PotentialEnergy <: Observable end
 
@@ -79,7 +88,7 @@ describe(io::IO, o::Delta) = print(io, "⟨δ(r", o.pair[1], o.pair[2], ")⟩")
 describe(io::IO, o::Cusp) = print(io, "ν", o.pair[1], o.pair[2])
 describe(io::IO, o::DistancePower) = print(io, "⟨r₁₃^", o.pow[1], " r₂₃^", o.pow[2], " r₁₂^", o.pow[3], "⟩")
 describe(io::IO, ::TotalEnergy) = print(io, "⟨H⟩")
-describe(io::IO, ::KineticEnergy) = print(io, "⟨T⟩")
+describe(io::IO, o::KineticEnergy) = print(io, o.particle == 0 ? "⟨T⟩" : "⟨p$(o.particle)²/2m$(o.particle)⟩")
 describe(io::IO, ::PotentialEnergy) = print(io, "⟨V⟩")
 
 # Expansion of the action, as Vector{Tuple{monomial, exponent set index, component, coefficient}} (same form as apply_H).
@@ -92,12 +101,15 @@ function apply_op(o::DistancePower, hd::HamiltonianData{T}, es::ExponentSets, ke
 end
 apply_op(::TotalEnergy, hd::HamiltonianData, es::ExponentSets, key::Key) = apply_H(hd, es, key)
 apply_op(::PotentialEnergy, hd::HamiltonianData, es::ExponentSets, key::Key) = apply_H(hd, es, key; potential_only=true)
-function apply_op(::KineticEnergy, hd::HamiltonianData{T}, es::ExponentSets, key::Key) where {T}
-    h0 = HamiltonianData{T}(hd.invμ1, hd.invμ2, hd.invm3, Tuple{NTuple{3,Int},T}[], Tuple{NTuple{3,Int},NTuple{3,Float64},T}[],
+function apply_op(o::KineticEnergy, hd::HamiltonianData{T}, es::ExponentSets, key::Key) where {T}
+    # 1/μᵢ = 1/mᵢ + 1/m₃: the part of one particle has the masses of the other two infinite
+    i3 = hd.invm3; inv = ((hd.invμ1, hd.invμ2, i3), (hd.invμ1 - i3, zero(T), zero(T)), (zero(T), hd.invμ2 - i3, zero(T)), (i3, i3, i3))[o.particle+1]
+    h0 = HamiltonianData{T}(inv..., Tuple{NTuple{3,Int},T}[], Tuple{NTuple{3,Int},NTuple{3,Float64},T}[],
                             hd.βσ, hd.split, hd.L, hd.unnatural, hd.w2)   # keep unnatural (else the neighbor component a+1 is generated) and w₂
     apply_H(h0, es, key)
 end
 _internal(o::Observable, π) = o
+_internal(o::KineticEnergy, π) = o.particle == 0 ? o : KineticEnergy(findfirst(==(o.particle), π))
 _internal(o::DistancePower, π) = (dm = _distance_map(π); p = ntuple(d -> o.pow[dm[d]], 3); DistancePower(p...))
 
 # --- Coalescence (δ and cusp) -----------------------------------------------------------
@@ -305,39 +317,47 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
     else
         tab = _element_table(Oφ, es, basis, 1:M, ntasks); _compute_elements!(tab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
     end
-    # g[n, u] = Σ_i c_i ⟨φ_i|u⟩ of state n
-    c = [T(w.c[i]) for w in wfs, i in 1:M]; nU = _nshifts(tab.index); g = zeros(T, nv, nU); next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:ntasks
-        Threads.@spawn while (local u = Threads.atomic_add!(next, 1)) <= nU
-            for i in 1:M
-                local x = @inbounds tab.vals[_index(tab.index, u, i)]
-                @inbounds for n in 1:nv; g[n, u] += c[n, i] * x; end
-            end
-        end
-    end
-    S = _contract(g, c, j -> ((tab.sofs[j], one(T)),), ntasks); norm = [sqrt(S[n, n]) for n in 1:nv]
+    S, sums = _contract(tab, T[w.c[i] for w in wfs, i in 1:M], from, ntasks); norm = [sqrt(S[n, n]) for n in 1:nv]
     out = [fill(T(NaN), nv, nv) for _ in ops]
-    for (k, o) in enumerate(table)
-        O = _contract(g, c, j -> (@view tab.hterms[j][from[k, j]+1:from[k+1, j]]), ntasks); out[o] .= O ./ (norm .* norm')
-    end
+    for (k, o) in enumerate(table); out[o] .= sums[k] ./ (norm .* norm'); end
     S = [S[n, n] for n in 1:nv]
-    for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, basis, es, hd, π, logvar, S)); out[o][n, n] = x; end
+    setprecision(BigFloat, max(precision(BigFloat), T === BigFloat ? 0 : precision(T))) do          # the coefficients cancel: never fewer bits than the states
+        for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, basis, es, hd, π, logvar, S)); out[o][n, n] = x; end
+    end
     out, S
 end
-# Σ_j Σ_{(u, a) ∈ terms(j)} g[m, u] a c[n, j] for all m, n
-function _contract(g::Matrix{T}, c::Matrix{T}, terms::F, ntasks::Int) where {T,F}
-    nv, M = size(c); parts = [zeros(T, nv, nv) for _ in 1:ntasks]
+# Σ_ij c[m, i] ⟨φ_i|O|φ_j⟩ c[n, j] of the unit operator and of every operator (terms from[k, j]+1:from[k+1, j] of column j), for all states m, n.
+# A function of its own: the type of the table is known here (each access of an element would allocate otherwise).
+function _contract(tab::ElementTable{T}, c::Matrix{T}, from::Matrix{Int}, ntasks::Int) where {T}
+    nv, M = size(c); nU = _nshifts(tab.index); nop = size(from, 1); g = zeros(T, nv, nU); next = Threads.Atomic{Int}(1)
+    @sync for _ in 1:ntasks          # g[m, u] = Σ_i c[m, i] ⟨φ_i|u⟩
+        Threads.@spawn while (local u = Threads.atomic_add!(next, 1)) <= nU
+            local s = zeros(T, nv)
+            @inbounds for i in 1:M
+                local x = tab.vals[_index(tab.index, u, i)]
+                for m in 1:nv; s[m] += c[m, i] * x; end
+            end
+            g[:, u] = s
+        end
+    end
+    parts = [zeros(T, nv, nv, nop) for _ in 1:ntasks]
     @sync for (t, cols) in enumerate(Iterators.partition(1:M, cld(M, ntasks)))
         Threads.@spawn begin
             local s = zeros(T, nv); local x = parts[t]
-            for j in cols
-                fill!(s, zero(T))
-                for (u, a) in terms(j), m in 1:nv; @inbounds s[m] += a * g[m, u]; end
-                for n in 1:nv, m in 1:nv; @inbounds x[m, n] += s[m] * c[n, j]; end
+            for j in cols, k in 1:nop            # k = 1: the unit operator
+                if k == 1
+                    @views s .= g[:, tab.sofs[j]]
+                else
+                    fill!(s, zero(T))
+                    @inbounds for l in from[k-1, j]+1:from[k, j]
+                        local u, a = tab.hterms[j][l]; for m in 1:nv; s[m] += a * g[m, u]; end
+                    end
+                end
+                @inbounds for n in 1:nv, m in 1:nv; x[m, n, k] += s[m] * c[n, j]; end
             end
         end
     end
-    reduce(+, parts)
+    x = reduce(+, parts); x[:, :, 1], [x[:, :, k] for k in 2:nop]
 end
 
 """

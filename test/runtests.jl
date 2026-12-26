@@ -762,8 +762,21 @@ end
         @test abs(x[1][1, 2]) < 1e-20 && abs(x[1][2, 1]) < 1e-20                      # orthogonal eigenstates
         @test abs(x[2][1, 2] - x[2][2, 1]) < 1e-50 && abs(x[2][1, 2] - x[3][1, 2]) < 1e-20 && abs(x[2][1, 2]) > 1e-3
         @test isnan(x[4][1, 2])
+        setprecision(() -> (@test abs(expectation(he, w[1], Delta(1, 3)) - x[4][1, 1]) < 1e-30), BigFloat, 53)        # the digits are those of the state
         @test_throws ArgumentError matrix_elements(he, [w[1], load_wavefunction(d, 3)], ops)
     end
+end
+@ts "kinetic energy of one particle, and the change of E with the masses" begin
+    es = ExponentSets([1.0], [0.5], [0.25]); kw = (; stages=2:2, T=Wide256, io=devnull, threshold=nothing)
+    for L in 0:1, sym in (NoSymmetry(), Exchange(iseven(L) ? 1 : -1))
+        m = sym isa Exchange ? ("3", "2", "3") : ("3", "2", "1.5"); z = sym isa Exchange ? (1, -1, 1) : (1, 1, -1)     # the equal pair 1, 3 is reordered
+        e = sym isa Exchange ? ExponentSets([0.75], [0.75], [0.25]) : es; d = mktempdir(); r = run_fc(ThreeBody(m, coulomb(z...)), e; L=L, symmetry=sym, outdir=d, kw...)
+        x = expectation(ThreeBody(m, coulomb(z...)), load_wavefunction(d, 2), [KineticEnergy(), KineticEnergy(1), KineticEnergy(2), KineticEnergy(3)])
+        @test abs(x[1] - x[2] - x[3] - x[4]) < 1e-60 && all(>(0), x)
+        E(m2) = run_fc(ThreeBody((m[1], m2, m[3]), coulomb(z...)), e; L=L, symmetry=sym, kw...)[end].states[1].E       # the functions do not depend on the masses at jmax = 0
+        h = big"1e-10"; @test abs((E(string(2 * (1 + h))) - E(string(2 * (1 - h)))) / 2h + x[3]) < 1e-15
+    end
+    @test_throws ArgumentError KineticEnergy(4)
 end
 @ts "expectation values for L ≥ 1 and the r₁₂ Gaussian (H₂⁺ ³P)" begin
     setprecision(BigFloat, 256) do
