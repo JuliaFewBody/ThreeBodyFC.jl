@@ -11,6 +11,23 @@ const Poly{T} = Dict{Mono,T}
 const Mono6 = NTuple{6,Int}
 const Poly6{T} = Dict{Mono6,T}
 
+"""
+Components W_k = R^{L−k} ρ^k (k = 0..L) in place of 𝒴_a = u₁^a u₂^{L−a}: R = u₁ − u₂, and ρ = −(w₁u₁ + w₂u₂), wᵢ = mᵢ/(m₁+m₂), the third
+particle from the center of mass of the first two. The two sets span the same space; W_k and W_{k±1} are coupled only through 1/mᵢ, so
+for two heavy particles the functions with larger k matter less (`component_stages` of `run_fc`).
+"""
+struct BodyFrame{T}
+    w::NTuple{2,Rational{BigInt}}       # w₁, w₂
+    wT::NTuple{2,T}
+    invm::NTuple{2,T}                   # 1/m₁, 1/m₂
+    invg::T                             # 1/(m₁+m₂) + 1/m₃
+end
+function BodyFrame(sys::ThreeBody, ::Type{T}) where {T}
+    any(m -> isinf(exact(Float64, m)), sys.masses[1:2]) && throw(ArgumentError("component_stages requires finite masses of particles 1 and 2"))
+    m1, m2 = _rat(sys.masses[1]), _rat(sys.masses[2]); m3 = exact(T, sys.masses[3]); q(x) = T(numerator(x)) / T(denominator(x))
+    w = (m1 // (m1 + m2), m2 // (m1 + m2))
+    BodyFrame{T}(w, q.(w), (q(1 // m1), q(1 // m2)), q(1 // (m1 + m2)) + (isinf(m3) ? zero(T) : inv(m3)))
+end
 "The Hamiltonian in the working precision T (independent of the system object; built once per precision)."
 struct HamiltonianData{T}
     invμ1::T
@@ -23,24 +40,32 @@ struct HamiltonianData{T}
     L::Int                    # total angular momentum (components a = 0..L; 0..L−1 for unnatural parity)
     unnatural::Bool           # unnatural parity (l₁ + l₂ = L + 1, 𝒴_a = (z₁u₂ − z₂u₁) u₁^a u₂^{L−1−a})
     w2::T                     # weight of r₂ in σ = r₁ + w₂ r₂ + βσ r₁₂ (∂σ/∂r₂ = w₂)
+    body::Union{Nothing,BodyFrame{T}}   # components W_k in place of 𝒴_a
 end
+HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, unnatural, w2) where {T} = HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, unnatural, w2, nothing)
 HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split) where {T} = HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, 0, false, one(T))
 HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L) where {T} = HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, false, one(T))
 HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, unnatural) where {T} = HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, unnatural, one(T))
 # Largest component index (L for natural, L − 1 for unnatural parity); the exchange mirror is a → this − a.
 _maxcomp(hd) = hd.L - hd.unnatural
+# Exchange of the components, as (mirror component, sign): 𝒴_a → 𝒴_{L−a}; W_k → (−1)^{L−k} W_k (u₁ ↔ u₂ for m₁ = m₂).
+struct BodyMirror; L::Int; end
+_mirror(hd) = hd.body === nothing ? _maxcomp(hd) : BodyMirror(hd.L)
+_mirror_comp(L::Int, a) = (L - a, 1)
+_mirror_comp(b::BodyMirror, k) = (k, iseven(b.L - k) ? 1 : -1)
 # Sign of the components under exchange (−1 for unnatural parity, where v = z₁u₂ − z₂u₁ changes sign).
 _xfactor(hd) = hd.unnatural ? -1 : 1
 
-function HamiltonianData(sys::ThreeBody, lv::LogVariable, ::Type{T}; L::Int=0, unnatural::Bool=false) where {T}
+function HamiltonianData(sys::ThreeBody, lv::LogVariable, ::Type{T}; L::Int=0, unnatural::Bool=false, body::Bool=false) where {T}
     L >= 0 || throw(ArgumentError("L ≥ 0 required (L=$L)"))
     unnatural && L < 1 && throw(ArgumentError("unnatural parity requires L ≥ 1"))
+    body && unnatural && throw(ArgumentError("the components W_k are for natural parity"))
     i1, i2, i3 = inverse_masses(sys, T)
     pw = Tuple{NTuple{3,Int},T}[]; ex = Tuple{NTuple{3,Int},NTuple{3,Float64},T}[]
     for t in sys.terms
         t isa PowerTerm ? push!(pw, (t.pow, exact(T, t.c))) : push!(ex, (t.pow, t.mu, exact(T, t.c)))
     end
-    HamiltonianData{T}(i1, i2, i3, pw, ex, T(lv.βσ), lv.split, L, unnatural, T(lv.w2))
+    HamiltonianData{T}(i1, i2, i3, pw, ex, T(lv.βσ), lv.split, L, unnatural, T(lv.w2), body ? BodyFrame(sys, T) : nothing)
 end
 
 # Keys whose coefficients cancel to zero are dropped, or kept with coefficient 0 when the task-local flag is set
@@ -190,14 +215,25 @@ The extra kinetic terms for L ≥ 1 due to the component 𝒴_a = u₁^a u₂^{L
 Natural parity: b = L − a, d₁ = a, d₂ = b. Unnatural parity (𝒴_a = v u₁^a u₂^{L−1−a}, v = z₁u₂ − z₂u₁): b = L − 1 − a,
 d₁ = a + 1, d₂ = b + 1 (degrees of 𝒴 in r₁, r₂; r₂·∇₁v = r₁·∇₂v = 0, so the neighbor coefficients stay a, b).
 The same-component part is added to `out`; the neighbor expansions are returned.
+
+Components W_k (`hd.body`): with p₁ = f₁/r₁, p₂ = f₂/r₂, p₁₂ = f₁₂/r₁₂ and 1/g = 1/(m₁+m₂) + 1/m₃,
+  same component: −(L−k) [w₂p₁/m₁ + w₁p₂/m₂ + (1/m₁ + 1/m₂) p₁₂] − k (p₁ + p₂)/g
+  W_{k+1}: (L−k) (p₁/m₁ − p₂/m₂),   W_{k−1}: k (w₂p₁ − w₁p₂)/g
 """
 function _angular_terms!(out::Dict{K,T}, f::Dict{K,T}, hd::HamiltonianData{T}, α::T, β::T, γ::T, a::Int, η::T=zero(T)) where {K,T}
     p = Int(hd.unnatural); b = hd.L - p - a; d1 = a + p; d2 = b + p; o = one(T)
     f1r = _shift(_d1(f, α), -1, 0, 0, 0, o); f2r = _shift(_d2(f, β, hd.w2), 0, -1, 0, 0, o); f12r = _shift(_d12(f, γ, hd.βσ, η), 0, 0, -1, 0, o)
+    nb = Tuple{Int,Dict{K,T}}[]
+    if hd.body !== nothing
+        (; wT, invm, invg) = hd.body
+        _addall!(out, f1r, -(b * wT[2] * invm[1] + a * invg)); _addall!(out, f2r, -(b * wT[1] * invm[2] + a * invg)); _addall!(out, f12r, -b * (invm[1] + invm[2]))
+        a >= 1 && (w = empty(f); _addall!(w, f1r, a * wT[2] * invg); _addall!(w, f2r, -a * wT[1] * invg); push!(nb, (a - 1, w)))
+        b >= 1 && (w = empty(f); _addall!(w, f1r, b * invm[1]); _addall!(w, f2r, -b * invm[2]); push!(nb, (a + 1, w)))
+        return nb
+    end
     _addall!(out, f1r, -hd.invμ1 * d1); _addall!(out, f12r, -hd.invμ1 * d1)
     _addall!(out, f2r, -hd.invμ2 * d2); _addall!(out, f12r, -hd.invμ2 * d2)
     iszero(hd.invm3) || _addall!(out, f12r, hd.invm3 * (d1 + d2))
-    nb = Tuple{Int,Dict{K,T}}[]
     if a >= 1
         w = empty(f); _addall!(w, f12r, hd.invμ1 * a)
         iszero(hd.invm3) || (_addall!(w, f2r, -hd.invm3 * a); _addall!(w, f12r, -hd.invm3 * a))

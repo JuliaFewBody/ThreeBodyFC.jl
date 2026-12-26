@@ -43,7 +43,7 @@ Drop the symmetrized functions (pairs of a representative φ and its mirror Pφ)
 earlier ones. The returned basis stays closed under mirroring and spans the same space; `ndep` is the number of dropped
 symmetrized functions.
 """
-function exact_independent(basis::Vector{Key}, es::ExponentSets, sym::Symmetry, L::Int=0; c2::Real=1, c12::Real=0)
+function exact_independent(basis::Vector{Key}, es::ExponentSets, sym::Symmetry, L=0; c2::Real=1, c12::Real=0)
     isempty(basis) && return (basis, 0)
     dmin = minimum(t[4] for t in basis)
     emax = maximum(t[4] for t in basis) - dmin
@@ -52,11 +52,12 @@ function exact_independent(basis::Vector{Key}, es::ExponentSets, sym::Symmetry, 
     pw(x) = (q = _modp(x); v = ones(Int64, emax + 1); for i in 2:emax+1; v[i] = _mulmod(v[i-1], q); end; v)
     p2, p12 = plain ? (Int64[], Int64[]) : (pw(c2), pw(c12))
     dv(t) = plain ? _depvec(t, dmin, binom) : _depvec(t, dmin, binom, p2, p12)
-    sign = sym isa Exchange ? sym.sign : 0
+    exchange = sym isa Exchange
     idx = Dict(b => i for (i, b) in enumerate(basis))
     piv = Dict{NTuple{6,Int},Dict{NTuple{6,Int},Int64}}()
     drop = Set{Int}()
     for (i, t) in enumerate(basis)
+        sign = exchange ? _mirror_sign(sym, t, L) : 0
         mi = sign == 0 ? i : idx[_mirror_key(t, es, L)]
         i <= mi || continue
         sign < 0 && mi == i && continue
@@ -87,6 +88,6 @@ function exact_independent(basis::Vector{Key}, es::ExponentSets, sym::Symmetry, 
             end
         end
     end
-    ndep = sign == 0 ? length(drop) : count(i -> i <= idx[_mirror_key(basis[i], es, L)], drop)
+    ndep = !exchange ? length(drop) : count(i -> i <= idx[_mirror_key(basis[i], es, L)], drop)
     ([t for (i, t) in enumerate(basis) if !(i in drop)], ndep)
 end

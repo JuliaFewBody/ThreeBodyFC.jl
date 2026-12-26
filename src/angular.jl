@@ -297,6 +297,25 @@ function angular_weight(L::Int, a::Int, c::Int; unnatural::Bool=false)
     end
 end
 
+"Coefficients of W_k in 𝒴_a, a = 0..L."
+function body_coefficients(L::Int, k::Int, w)
+    p = [big(1) // 1]; times(c1, c2) = (z = zeros(Rational{BigInt}, length(p) + 1); for i in eachindex(p); z[i+1] += c1 * p[i]; z[i] += c2 * p[i]; end; p = z)
+    for _ in 1:L-k; times(1, -1); end
+    for _ in 1:k; times(-w[1], -w[2]); end
+    p
+end
+
+"""
+    body_weight(L, k, l, w) -> Vector{((p, q, s), w)}
+
+The weight of the components W_k, W_l (`BodyFrame`) as a polynomial in r₁, r₂, r₁₂; W_00 is one power of r₁₂.
+"""
+function body_weight(L::Int, k::Int, l::Int, w)
+    out = Dict{NTuple{3,Int},Rational{BigInt}}(); ck, cl = body_coefficients(L, k, w), body_coefficients(L, l, w)
+    for a in 0:L, c in 0:L, (p, x) in angular_weight(L, a, c); out[p] = get(out, p, big(0) // 1) + ck[a+1] * cl[c+1] * x; end
+    sort!([(p, x) for (p, x) in out if !iszero(x)])
+end
+
 const _LEG = Dict{NTuple{4,Int},Vector{Tuple{Int,Vector{Tuple{Int,Int,Rational{BigInt}}}}}}()
 # ∫₋₁¹ P_l(x) x^j dx (nonzero only for j ≥ l with j − l even)
 _pmom(l, j) = j < l || isodd(j - l) ? big(0) // 1 :

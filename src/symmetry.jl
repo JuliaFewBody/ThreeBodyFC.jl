@@ -34,7 +34,9 @@ end
 
 # P swaps r₁ ↔ r₂ and maps the component 𝒴_a = u₁^a u₂^{L−a} to 𝒴_{L−a} (no sign); L is the largest component index.
 # Unnatural parity maps 𝒴_a → −𝒴_{L−1−a}: callers pass L − 1 and the sign-flipped `_component_symmetry`.
-_mirror_key(t::Key, es::ExponentSets, L::Int=0) = (t[2], t[1], t[3], t[4], t[5], find_set(es, es.β[t[6]], es.α[t[6]], es.γ[t[6]], es.η[t[6]]), L - t[7])
+# `L` is the largest component index, or a `BodyMirror` for the components W_k, whose sign `_mirror_sign` multiplies that of the symmetry.
+_mirror_key(t::Key, es::ExponentSets, L=0) = (t[2], t[1], t[3], t[4], t[5], find_set(es, es.β[t[6]], es.α[t[6]], es.γ[t[6]], es.η[t[6]]), _mirror_comp(L, t[7])[1])
+_mirror_sign(sym::Exchange, t::Key, L) = sym.sign * _mirror_comp(L, t[7])[2]
 
 """
     symmetrize_basis(sym, basis, es) -> basis
@@ -60,10 +62,10 @@ _component_symmetry(s::NoSymmetry, hd) = s
 _component_symmetry(s::Exchange, hd) = Exchange(s.sign * _xfactor(hd))
 
 "Dimension after symmetrization (antisymmetric keys that are their own mirror vanish and are not counted)."
-_symdim(::NoSymmetry, basis, es, L::Int=0) = length(basis)
-function _symdim(sym::Exchange, basis::Vector{Key}, es::ExponentSets, L::Int=0)
+_symdim(::NoSymmetry, basis, es, L=0) = length(basis)
+function _symdim(sym::Exchange, basis::Vector{Key}, es::ExponentSets, L=0)
     idx = Dict(b => i for (i, b) in enumerate(basis))
-    count(i -> (m = idx[_mirror_key(basis[i], es, L)]; i <= m && !(sym.sign < 0 && m == i)), eachindex(basis))
+    count(i -> (m = idx[_mirror_key(basis[i], es, L)]; i <= m && !(m == i && _mirror_sign(sym, basis[i], L) < 0)), eachindex(basis))
 end
 
 """
@@ -83,12 +85,13 @@ function assemble_projected(sym::Exchange, hd::HamiltonianData{T}, ctx, es::Expo
                             spill_dirs::NTuple{2,Union{Nothing,String}}=(nothing, nothing), dscale=nothing, kw...) where {T}
     idx = Dict(b => i for (i, b) in enumerate(basis))
     sym = _component_symmetry(sym, hd)                  # unnatural parity flips the sign of component mirrors
-    mirror = [get(idx, _mirror_key(t, es, _maxcomp(hd)), 0) for t in basis]
+    mirror = [get(idx, _mirror_key(t, es, _mirror(hd)), 0) for t in basis]
     any(==(0), mirror) && error("basis is not closed under exchange (call symmetrize_basis first)")
-    reps = [i for i in eachindex(basis) if i <= mirror[i] && !(sym.sign < 0 && mirror[i] == i)]
-    C = ExchangeMap(length(basis), reps, mirror, sym.sign)
+    sgn(i) = _mirror_sign(sym, basis[i], _mirror(hd))
+    reps = [i for i in eachindex(basis) if i <= mirror[i] && !(mirror[i] == i && sgn(i) < 0)]
+    C = ExchangeMap(length(basis), reps, mirror, sgn.(reps))
     tab = _filled_table(hd, ctx, es, basis; rows=reps, ntasks=ntasks, kw...)
-    H, S = _fill(tab, [(i, mirror[i], sym.sign) for i in reps], ntasks; symmetric=true, packed=packed, progress=progress, io=io,
+    H, S = _fill(tab, [(i, mirror[i], sgn(i)) for i in reps], ntasks; symmetric=true, packed=packed, progress=progress, io=io,
                  spill_dirs=spill_dirs, dscale=dscale)
     (H, S, C)
 end
@@ -102,15 +105,15 @@ struct ExchangeMap
     M::Int
     reps::Vector{Int}       # representatives
     mirror::Vector{Int}     # index of the mirror
-    sign::Int
+    signs::Vector{Int}      # sign of the mirror in each column
 end
 Base.size(C::ExchangeMap) = (C.M, length(C.reps))
 function Base.:*(C::ExchangeMap, x::AbstractVector{T}) where {T}
     length(x) == length(C.reps) || throw(DimensionMismatch("C is $(size(C)), x has length $(length(x))"))
     y = zeros(T, C.M)
     for (a, i) in enumerate(C.reps)
-        y[i] += x[a]; y[C.mirror[i]] += C.sign * x[a]
+        y[i] += x[a]; y[C.mirror[i]] += C.signs[a] * x[a]
     end
     y
 end
-Base.Matrix(C::ExchangeMap) = (A = zeros(Int, size(C)); for (a, i) in enumerate(C.reps); A[i, a] += 1; A[C.mirror[i], a] += C.sign; end; A)
+Base.Matrix(C::ExchangeMap) = (A = zeros(Int, size(C)); for (a, i) in enumerate(C.reps); A[i, a] += 1; A[C.mirror[i], a] += C.signs[a]; end; A)

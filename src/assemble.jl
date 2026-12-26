@@ -47,7 +47,7 @@ function _filled_table(hd::HamiltonianData{T}, ctx::IntegralContext{T}, es::Expo
     close_exponent_sets!(hd, es, basis)
     Hφ = _apply_all(hd, es, basis, hd.split ? Mono6 : Mono)
     if hd.L > 0 || _gaussian(es)
-        tab = _element_table_direct(Hφ, es, basis, rows, ntasks, hd.L, ctx; unnatural=hd.unnatural)   # fills the values too
+        tab = _element_table_direct(Hφ, es, basis, rows, ntasks, hd.L, ctx; unnatural=hd.unnatural, body=hd.body)   # fills the values too
     else
         tab = _element_table(Hφ, es, basis, rows, ntasks)
         _compute_elements!(tab, ctx, ntasks, cache_cap; prefetch=prefetch && !ctx.split)
@@ -188,7 +188,7 @@ end
 # (`Angular.angular_weight`). Gaussian (η > 0): elements from `element_gauss`, with the Q tables per (a, c, η) built first in
 # parallel and only read afterwards. Keys are the 8-tuple plus (η, a, c); values are Σ w × element(A+p, B+q, C+s, …).
 function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int, L::Int, ctx::IntegralContext{T};
-                               unnatural::Bool=false) where {T}
+                               unnatural::Bool=false, body=nothing) where {T}
     R = length(rows); offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
     nU = length(offs)
     idx = Matrix{Int32}(undef, nU, R)
@@ -221,7 +221,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
         end
     end
     # angular weights only for component pairs that occur in the keys (stage n uses ~n components at the ends)
-    W = Dict((a, c) => [(p, T(w)) for (p, w) in (L == 0 ? [((0, 0, 0), 1 // 1)] : Angular.angular_weight(L, a, c; unnatural=unnatural))]
+    W = Dict((a, c) => [(p, T(w)) for (p, w) in (L == 0 ? [((0, 0, 0), 1 // 1)] : body === nothing ? Angular.angular_weight(L, a, c; unnatural=unnatural) : Angular.body_weight(L, a, c, body.w))]
              for (a, c) in unique((k[10], k[11]) for k in keys))
     # Gaussian tables: p, q ranges per (a, c, η), including the shifts by W
     need = Dict{NTuple{3,Int},NTuple{4,Int}}()
@@ -265,7 +265,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
         # Elements whose angular integral vanishes exactly are skipped: if the σ and r₁₂ exponents do not depend on x = cos θ₁₂
         # (βσ = 0, not split, γ sum 0) and the basis power C = k[3] − 1 of r₁₂ is even with 0 ≤ C < 2 l_min(a, c), then
         # ∫ r₁₂^C W_ac dx = 0 (mirror pairs have (L+1)(L+2)/2 terms whose sum cancels to 0).
-        xfree = !ctx.split && isone(ctx.λ)
+        xfree = !ctx.split && isone(ctx.λ) && body === nothing      # W_k: few terms, no cancellation at large l_min
         lmin = Dict(ac => (L == 0 || !xfree ? 0 : Angular.angular_lmin(L, ac...; unnatural=unnatural)) for ac in Base.keys(W))
         zeroel(k) = xfree && iszero(reinterpret(Float64, k[8])) && (C = k[3] - 1; C >= 0 && iseven(C) && C < 2lmin[(k[10], k[11])])
         # Odd C and even C ≥ 2 l_min use partial waves (Sack's expansion, src/partialwave.jl): one-dimensional quadrature per
