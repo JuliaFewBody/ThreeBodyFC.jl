@@ -620,16 +620,6 @@ function _magnitude_probe(hd, ctx, es, basis::Vector{Key}, ntasks::Int)
     minimum(vals), maximum(vals)
 end
 
-"""
-Type with at least `bits` bits that replaces the working type T: the first of `_WIDE_STEPS` that is wide enough, above that BigFloat.
-T = BigFloat stays.
-"""
-function _raised_type(::Type{T}, bits::Integer) where {T}
-    T === BigFloat && return BigFloat
-    for W in _WIDE_STEPS; bits <= precision(W) && return W; end
-    BigFloat
-end
-const _WIDE_STEPS = (Wide256, WideFloat{8}, Wide512, WideFloat{14}, Wide1024)      # 261, 365, 521, 677, 1041 bits
 _raised_name(::Type{W}, _) where {W<:WideFloat} = W === Wide256 ? "Wide256" : W === Wide512 ? "Wide512" : W === Wide1024 ? "Wide1024" : "Wide$(precision(W) - 1)"
 _raised_name(::Type{BigFloat}, bits) = "bigfloat_$bits"
 _raised_label(::Type{Tn}, bits) where {Tn} = Tn === BigFloat ? "BigFloat $bits bits (about $(floor(Int, bits * log10(2))) digits)" :

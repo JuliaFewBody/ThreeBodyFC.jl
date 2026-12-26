@@ -101,3 +101,21 @@ function qed_leading(sys::ThreeBody, wf; bethe, kinds=:auto, α=big"7.2973525693
     (E=Eα3 * a^3, E_over_α3=Eα3, parts=parts, D=D, β=β, kinds=kd, delta=δ,
      Q=Dict(pairs[p] => vals[i] for (p, i) in idxQ), delta_drachman=Dict(pairs[p] => vals[i] for (p, i) in idxD))
 end
+
+"""
+    qed_correction(sys, wf; lnk0, α=7.2973525693e-3, N=50, logvar=LogVariable()) -> NamedTuple
+
+Leading QED term of singlet S states of two-electron atoms (arXiv:2301.05442 Eq. 6, infinite nuclear mass):
+δE_QED/α³ = (4Z/3)(19/30 − 2 ln α − ln k₀)⟨δ(r₁)+δ(r₂)⟩ + (164/15 + (14/3) ln α)⟨δ(r₁₂)⟩ − (7/6π)⟨1/r₁₂³⟩_AS.
+The Bethe logarithm ln k₀ is an input. Electron–nucleus δ in closed form; electron–electron δ and AS in Drachman's form (`araki_sucher`).
+"""
+function qed_correction(sys::ThreeBody, wf; lnk0, α=big"7.2973525693e-3", N::Int=50, logvar::LogVariable=LogVariable(),
+                        T::Union{Type,Nothing}=nothing)
+    (sys.masses[1] == "1" && sys.masses[2] == "1" && isinf_mass(sys.masses[3])) ||
+        throw(ArgumentError("qed_correction requires a two-electron atom (1, 1, ∞) in this input order"))
+    q = Dict(t.pow => exact(BigFloat, t.c) for t in sys.terms if t isa PowerTerm)
+    # wrapper of the general qed_leading (the same formula for He with infinite mass). −(7/6π)⟨1/r₁₂³⟩_AS = −(14/3)Q (AS = 4πQ)
+    r = qed_leading(sys, wf; bethe=lnk0, α=α, N=N, logvar=logvar, T=T)
+    (EQED=r.E_over_α3, araki_sucher=4 * BigFloat(Base.MathConstants.pi) * r.Q[(1, 2)], delta12=r.delta_drachman[(1, 2)],
+     delta_nuc=(r.delta[1], r.delta[2]), Z=-q[(-1, 0, 0)], lnk0=BigFloat(lnk0), α=BigFloat(α))
+end

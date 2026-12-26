@@ -49,7 +49,7 @@ run_fc(ThreeBody(("1836.152673426", "1836.152673426", "1"), coulomb(1, 1, -1)), 
 | Solving | `run_fc` (also `L ≥ 1`, `nstates` for excited states), `count_basis` |
 | Choosing exponents | `default_sets`, `theory_sets`, `set_rule`, `auto_basis`, `auto_exponents`, `auto_form`, `late_greedy`, `optimize_exponents` |
 | Results | `load_results`, `load_wavefunction`, `compare` |
-| Expectation values | `expectation`, `expectation_quad`, `variance`, `temple`, `distribution` |
+| Expectation values | `expectation`, `matrix_elements` (all states of a run at once), `expectation_quad`, `variance`, `temple`, `distribution` |
 
 Relativistic, fine-structure and QED corrections, the Bethe logarithm, and resonances by complex rotation (`complex_rotation`) are in `ThreeBodyFC.Experimental` (not yet optimized; the interface may change).
 

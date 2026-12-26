@@ -81,6 +81,17 @@ function _apply_all(hd::HamiltonianData{T}, es::ExponentSets, basis::Vector{Key}
     Hφ
 end
 
+"""
+Type with at least `bits` bits that replaces the working type T: the first of `_WIDE_STEPS` that is wide enough, above that BigFloat.
+T = BigFloat stays.
+"""
+function _raised_type(::Type{T}, bits::Integer) where {T}
+    T === BigFloat && return BigFloat
+    for W in _WIDE_STEPS; bits <= precision(W) && return W; end
+    BigFloat
+end
+const _WIDE_STEPS = (Wide256, WideFloat{8}, Wide512, WideFloat{14}, Wide1024)      # 261, 365, 521, 677, 1041 bits
+
 # --- Element table ----------------------------------------------------------------
 #
 # An element is determined by row basis b = (A,B,C,d,j,k) + column term shift o = (x,y,z,dd,R,jl,k'); its key is the same 8-tuple as

@@ -32,10 +32,14 @@ include("dependence.jl")
 include("solvers.jl")
 include("subsystems.jl")
 include("order.jl")
+include("observables.jl")      # expectation values (submodule independent of the FC method; nothing below this line is known to it)
+using .Observables: Observable, DistancePower, TotalEnergy, KineticEnergy, PotentialEnergy, Delta, Cusp, matrix_elements, expectation, variance, temple,
+    distribution, expectation_quad, InverseSquare, DrachmanDelta12, DrachmanDelta, KineticQuad, PairAxis, quad_type, P4, LaplacianProduct,
+    EnergyMinusVSquared, Retardation, ArakiSucherPart, QTerm, LDot, LTensor, Uehling, relativistic_correction, araki_sucher, breit_pauli,
+    fine_structure, spin_hamiltonian, isinf_mass
 include("driver.jl")
 include("autoexp.jl")
 include("output.jl")
-include("observables.jl")
 include("bethe.jl")
 include("qed.jl")             # leading mα⁵ QED for general three-body systems (uses the current weights of bethe.jl)
 include("complexscale.jl")    # complex rotation (resonances), through the on_matrices hook of run_fc
@@ -46,7 +50,7 @@ export FCRule, KernelQuadrature
 export NoSymmetry, Exchange
 export CholeskyInverseIteration, CanonicalCut, PivotedSubset
 export run_fc, count_basis, optimize_alpha, optimize_exponents, auto_exponents, auto_w2, w2_rule, set_rule, theory_sets, default_sets, auto_form, auto_basis, auto_gaussr, late_greedy, thresholds, pair_scales, energy_error, hermiticity, default_exponents, default_symmetry, fmt, compare, load_results, load_wavefunction
-export expectation, DistancePower, TotalEnergy, KineticEnergy, PotentialEnergy, Delta, Cusp, variance, temple, distribution
+export expectation, matrix_elements, DistancePower, TotalEnergy, KineticEnergy, PotentialEnergy, Delta, Cusp, variance, temple, distribution
 export expectation_quad, InverseSquare, DrachmanDelta12, DrachmanDelta, KineticQuad, PairAxis, quad_type
 export WideFloat, Wide256, Wide512, Wide1024, Float64x2, Float64x3, Float64x4
 

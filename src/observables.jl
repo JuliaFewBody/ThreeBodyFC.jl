@@ -1,14 +1,33 @@
-# Observables: expectation values ⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩ of a saved wave function ψ = Σ_i c_i φ_i (`load_wavefunction`).
+# Observables: expectation values ⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩ of a wave function ψ = Σ_i c_i φ_i.
+#
+# A submodule that knows nothing of the FC method: it is loaded before the generation of functions, the solvers and `run_fc`, and uses only the
+# names listed below (the system, the form of the functions, the action of H on a function, the table of element integrals). A wave function
+# is anything with the fields `basis` (A, B, C, d, j, set, component), `α`, `β`, `γ`, `c`, `E` and, where needed, `η`, `order`, `L`, `unnatural`
+# (`load_wavefunction` returns such a named tuple).
 #
 # An operator O is handled like H: its action on a basis key, Oφ_j = Σ (monomial, exponent set, coefficient) (`apply_op`), is
 # looked up in the same element table as the assembly (rows = basis, column shifts = expansion terms). No matrix is formed:
 #   g_u = Σ_i c_i ⟨φ_i | shift u⟩,   ⟨ψ|O|ψ⟩ = Σ_j c_j Σ_{(u, a) ∈ Oφ_j} a g_u
 # (the cost of one table). Multi-component L ≥ 1 states keep the same "key → expansion" form.
+module Observables
 
-"Operator for expectation values; `apply_op(op, hd, es, key)` expands its action on a basis key."
+using LinearAlgebra: Hermitian, I, eigen, eigvals
+using Printf
+using MultiFloats
+using WideFloats: Wide256, Wide512, Wide1024, WideFloat
+using ..Angular
+using ..Integrals: IntegralContext, KernelQuadrature
+import ..Integrals: describe
+using ..ThreeBodyFC: ThreeBody, PowerTerm, exact, inverse_masses, permute, _distance_map, _PAIR_PARTICLES,                 # the system
+    ExponentSets, LogVariable, Key, Mono, Mono6, Poly, Poly6, _gaussian, _d1, _d2, _d12,                                   # the functions
+    HamiltonianData, apply_H, kinetic_terms, _maxcomp,                                                                     # H on a function
+    close_exponent_sets!, _element_table, _element_table_direct, _compute_elements!, _index, _nshifts, _raised_type        # the element table
+
 # keys of wave functions saved without components are 6-tuples (L = 0)
 _key7(t::NTuple{7,Int}) = t
 _key7(t::NTuple{6,Int}) = (t..., 0)
+
+"Operator for expectation values; `apply_op(op, hd, es, key)` expands its action on a basis key."
 abstract type Observable end
 
 """
@@ -53,6 +72,8 @@ struct Cusp <: Observable
     Cusp(i::Integer, j::Integer) = (i != j && i in 1:3 && j in 1:3) ? new(minmax(Int(i), Int(j))) :
                                    throw(ArgumentError("particle pair ($i, $j)"))
 end
+
+const _Coalescence = Union{Delta,Cusp}             # values on the line where two particles meet
 
 describe(io::IO, o::Delta) = print(io, "⟨δ(r", o.pair[1], o.pair[2], ")⟩")
 describe(io::IO, o::Cusp) = print(io, "ν", o.pair[1], o.pair[2])
@@ -225,6 +246,100 @@ function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::
     comps ? (ψs, dψs) : (ψs[1], dψs[1])
 end
 
+# Value of δ or the cusp for one state; S = ⟨ψ|ψ⟩ in the element measure. With the components f_a of ψ on the line where the two particles meet,
+# ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² S) (the elements drop 8π²; for L ≥ 1 averaged over M, the factors 1/(2L+1) cancel). Only the terms of the angular
+# weight W_ac with power 0 in the distance of the pair survive; all vanish for unnatural parity. For the cusp the derivatives of the angular part
+# vanish in the spherical average around the line.
+function _coalescence_value(op::_Coalescence, wf, basis, es::ExponentSets, hd::HamiltonianData, π, logvar::LogVariable, S)
+    L = hd.L; d = findfirst(==(findfirst(==(op.pair), _PAIR_PARTICLES)), _distance_map(π))          # input pair → internal distance
+    ncomp = L == 0 ? 1 : _maxcomp(hd) + 1
+    ψ, dψ = _coalescence(basis, es, wf.c, d, logvar.βσ, logvar.split; derivative=op isa Cusp, ncomp=ncomp, comps=true, w2=logvar.w2)
+    line(f, g) = begin                   # Σ_ac ∫ r² f_a g_c W_ac dr
+        s = BigFloat(0)
+        for a in 0:ncomp-1, c in 0:ncomp-1
+            (isempty(f[a+1]) || isempty(g[c+1])) && continue
+            for (pw, w) in (L == 0 ? (((0, 0, 0), 1),) : Angular.angular_weight(L, a, c; unnatural=hd.unnatural))
+                pw[d] == 0 && (s += BigFloat(w) * _pair_sum(f[a+1], g[c+1]; shift=sum(pw)))
+            end
+        end
+        s
+    end
+    n = line(ψ, ψ)
+    op isa Delta && return n / (2 * BigFloat(Base.MathConstants.pi) * BigFloat(S))
+    L > 0 && iszero(n) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
+    line(ψ, dψ) / n
+end
+
+"""
+    matrix_elements(sys, wfs, ops; T=nothing, logvar=LogVariable(), engine=nothing, ntasks) -> Vector{Matrix}
+
+⟨ψ_m|O|ψ_n⟩ / √(⟨ψ_m|ψ_m⟩⟨ψ_n|ψ_n⟩) for every operator O of `ops` between all wave functions `wfs` of one stage of one run (the same
+basis). The table of elements is made once for all operators and states. The diagonals are the values of [`expectation`](@ref);
+`Delta` and `Cusp` give only the diagonal (NaN elsewhere). The other arguments are those of `expectation`.
+"""
+matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVector{<:Observable}; kwargs...) = _matrix_elements(sys, wfs, ops; kwargs...)[1]
+# the matrices, and ⟨ψ|ψ⟩ of every state in the element measure
+function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVector{<:Observable}; T::Union{Type,Nothing}=nothing,
+                          logvar::LogVariable=LogVariable(), engine=nothing, ntasks::Int=Threads.nthreads())
+    wf = first(wfs); same(w) = all(k -> isequal(get(w, k, nothing), get(wf, k, nothing)), (:basis, :α, :β, :γ, :η, :order, :L, :unnatural))
+    all(same, wfs) || throw(ArgumentError("the wave functions do not have the same basis"))
+    all(w -> length(w.c) == length(w.basis), wfs) || throw(ArgumentError("the numbers of coefficients and basis functions differ"))
+    if T === nothing
+        Tn = _raised_type(Wide256, maximum(w -> max(precision(BigFloat), eltype(w.c) <: Union{WideFloat,BigFloat} ? maximum(precision, w.c) : 0), wfs))
+        v, S = _matrix_elements(sys, wfs, ops; T=Tn, logvar=logvar, engine=engine, ntasks=ntasks)
+        return Tn === BigFloat ? (v, S) : ([BigFloat.(x; precision=precision(Tn)) for x in v], BigFloat.(S; precision=precision(Tn)))
+    end
+    π = hasproperty(wf, :order) ? wf.order : (1, 2, 3); sysi = π == (1, 2, 3) ? sys : permute(sys, π)
+    es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
+    basis = _key7.(wf.basis); M = length(basis); nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false)
+    hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un); close_exponent_sets!(hd, es, basis)
+    ctx = IntegralContext(T, engine === nothing ? KernelQuadrature(T) : engine, logvar)
+    # The operators that act on the functions, one after the other in every column of one table; terms from[k, j]+1:from[k+1, j] belong to operator k.
+    table = findall(o -> !(o isa _Coalescence), ops); acts = [_internal(ops[k], π) for k in table]
+    Oφ = Vector{Vector{Tuple{hd.split ? Mono6 : Mono,Int,Int,T}}}(undef, M); from = zeros(Int, length(acts) + 1, M)
+    Threads.@threads for j in 1:M
+        local x = [apply_op(o, hd, es, basis[j]) for o in acts]
+        Oφ[j] = reduce(vcat, x; init=eltype(Oφ)()); from[2:end, j] = cumsum(length.(x))
+    end
+    if L > 0 || _gaussian(es)            # angular weights, Gaussian integrals
+        tab = _element_table_direct(Oφ, es, basis, 1:M, ntasks, L, ctx; unnatural=un)
+    else
+        tab = _element_table(Oφ, es, basis, 1:M, ntasks); _compute_elements!(tab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
+    end
+    # g[n, u] = Σ_i c_i ⟨φ_i|u⟩ of state n
+    c = [T(w.c[i]) for w in wfs, i in 1:M]; nU = _nshifts(tab.index); g = zeros(T, nv, nU); next = Threads.Atomic{Int}(1)
+    @sync for _ in 1:ntasks
+        Threads.@spawn while (local u = Threads.atomic_add!(next, 1)) <= nU
+            for i in 1:M
+                local x = @inbounds tab.vals[_index(tab.index, u, i)]
+                @inbounds for n in 1:nv; g[n, u] += c[n, i] * x; end
+            end
+        end
+    end
+    S = _contract(g, c, j -> ((tab.sofs[j], one(T)),), ntasks); norm = [sqrt(S[n, n]) for n in 1:nv]
+    out = [fill(T(NaN), nv, nv) for _ in ops]
+    for (k, o) in enumerate(table)
+        O = _contract(g, c, j -> (@view tab.hterms[j][from[k, j]+1:from[k+1, j]]), ntasks); out[o] .= O ./ (norm .* norm')
+    end
+    for o in setdiff(eachindex(ops), table), n in 1:nv; out[o][n, n] = _coalescence_value(ops[o], wfs[n], basis, es, hd, π, logvar, S[n, n]); end
+    out, [S[n, n] for n in 1:nv]
+end
+# Σ_j Σ_{(u, a) ∈ terms(j)} g[m, u] a c[n, j] for all m, n
+function _contract(g::Matrix{T}, c::Matrix{T}, terms::F, ntasks::Int) where {T,F}
+    nv, M = size(c); parts = [zeros(T, nv, nv) for _ in 1:ntasks]
+    @sync for (t, cols) in enumerate(Iterators.partition(1:M, cld(M, ntasks)))
+        Threads.@spawn begin
+            local s = zeros(T, nv); local x = parts[t]
+            for j in cols
+                fill!(s, zero(T))
+                for (u, a) in terms(j), m in 1:nv; @inbounds s[m] += a * g[m, u]; end
+                for n in 1:nv, m in 1:nv; @inbounds x[m, n] += s[m] * c[n, j]; end
+            end
+        end
+    end
+    reduce(+, parts)
+end
+
 """
     expectation(sys, wf, ops; T=nothing, logvar=LogVariable(), engine=nothing, ntasks) -> Vector
 
@@ -235,102 +350,7 @@ values are BigFloat, computed with the bits of the run or `precision(BigFloat)`,
 `setprecision` at least to that of the run. Checks: `TotalEnergy()` reproduces `wf.E`; for pure Coulomb systems
 `PotentialEnergy()` / `TotalEnergy()` = 2 (virial theorem, up to the non-optimality of the exponents).
 """
-function expectation(sys::ThreeBody, wf, ops::AbstractVector{<:Observable}; T::Union{Type,Nothing}=nothing, logvar::LogVariable=LogVariable(),
-                     engine=nothing, ntasks::Int=Threads.nthreads(), _norm::Bool=false)
-    if T === nothing
-        Tn = _raised_type(Wide256, max(precision(BigFloat), eltype(wf.c) <: Union{WideFloat,BigFloat} ? maximum(precision, wf.c) : 0))
-        v = expectation(sys, wf, ops; T=Tn, logvar=logvar, engine=engine, ntasks=ntasks, _norm=_norm)
-        return Tn === BigFloat ? v : BigFloat[BigFloat(x; precision=precision(Tn)) for x in v]
-    end
-    π = hasproperty(wf, :order) ? wf.order : (1, 2, 3)
-    sysi = π == (1, 2, 3) ? sys : permute(sys, π)
-    es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
-    basis = _key7.(wf.basis); M = length(basis)
-    L = get(wf, :L, 0); un = get(wf, :unnatural, false)
-    length(wf.c) == M || throw(ArgumentError("$(length(wf.c)) coefficients for $M basis functions"))
-    hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un)
-    direct = L > 0 || _gaussian(es)      # elements from the direct table (angular weights, Gaussian integrals; _element_table_direct)
-    close_exponent_sets!(hd, es, basis)
-    ctx = IntegralContext(T, engine === nothing ? KernelQuadrature(T) : engine, logvar)
-    c = T.(wf.c)
-    K = hd.split ? Mono6 : Mono
-    out = T[]
-    Snorm = Ref{Any}(nothing)
-    for op in ops
-        if op isa Delta || op isa Cusp
-            # Cusp for L ≥ 1 and Gaussians: radial derivatives of the angular part vanish in the spherical average around the
-            # coalescence point, so the same W_ac sums as δ: numerator Σ W_ac ∫ r² f_a ∂f_c, denominator Σ W_ac ∫ r² f_a f_c
-            dm = _distance_map(π)
-            din = findfirst(==(op.pair), _PAIR_PARTICLES)
-            d = findfirst(==(din), dm)                         # input pair → internal distance
-            ncomp = L == 0 ? 1 : _maxcomp(hd) + 1
-            ψ, dψ = _coalescence(basis, es, wf.c, d, logvar.βσ, logvar.split; derivative=op isa Cusp, ncomp=ncomp, comps=L > 0, w2=logvar.w2)
-            if op isa Delta
-                Snorm[] === nothing && (Snorm[] = expectation(sys, wf, [DistancePower(0, 0, 0)]; T=T, logvar=logvar, engine=engine,
-                                                              ntasks=ntasks, _norm=true)[1])
-                # ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² · Σ c c S) (the element integrals drop 8π²). For L ≥ 1, averaged over M: numerator
-                # (4π/(2L+1)) Σ_ac ∫ r² f_a f_c W_ac|coalescence, denominator 8π²/(2L+1) S' (S' with W), the same form as L = 0.
-                # Only W_ac terms with power 0 in the coalescence coordinate survive, as r^{sum of powers} (all vanish for unnatural parity)
-                num = if ncomp == 1 && L == 0
-                    _pair_sum(ψ, ψ)
-                else
-                    acc = BigFloat(0)
-                    for a in 0:ncomp-1, cc in 0:ncomp-1
-                        (isempty(ψ[a+1]) || isempty(ψ[cc+1])) && continue
-                        for (pw, w) in Angular.angular_weight(L, a, cc; unnatural=un)
-                            pw[d] == 0 || continue
-                            acc += BigFloat(w) * _pair_sum(ψ[a+1], ψ[cc+1]; shift=sum(pw))
-                        end
-                    end
-                    acc
-                end
-                push!(out, T(num / (2 * BigFloat(Base.MathConstants.pi) * BigFloat(Snorm[]))))
-            elseif ncomp == 1 && L == 0
-                push!(out, T(_pair_sum(ψ, dψ) / _pair_sum(ψ, ψ)))
-            else
-                nu = BigFloat(0); de = BigFloat(0)
-                for a in 0:ncomp-1, cc in 0:ncomp-1
-                    (isempty(ψ[a+1]) || (isempty(ψ[cc+1]) && isempty(dψ[cc+1]))) && continue
-                    for (pw, w) in Angular.angular_weight(L, a, cc; unnatural=un)
-                        pw[d] == 0 || continue
-                        isempty(dψ[cc+1]) || (nu += BigFloat(w) * _pair_sum(ψ[a+1], dψ[cc+1]; shift=sum(pw)))
-                        isempty(ψ[cc+1]) || (de += BigFloat(w) * _pair_sum(ψ[a+1], ψ[cc+1]; shift=sum(pw)))
-                    end
-                end
-                iszero(de) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
-                push!(out, T(nu / de))
-            end
-            continue
-        end
-        oi = _internal(op, π)
-        Oφ = Vector{Vector{Tuple{K,Int,Int,T}}}(undef, M)
-        Threads.@threads for j in 1:M
-            Oφ[j] = apply_op(oi, hd, es, basis[j])
-        end
-        if direct
-            tab = _element_table_direct(Oφ, es, basis, 1:M, ntasks, L, ctx; unnatural=un)
-        else
-            tab = _element_table(Oφ, es, basis, 1:M, ntasks)
-            _compute_elements!(tab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
-        end
-        nU = _nshifts(tab.index)
-        # g_u = Σ_i c_i ⟨φ_i|u⟩ (per shift u; partial sums per thread)
-        parts = [zeros(T, nU) for _ in 1:ntasks]
-        @sync for (t, rr) in enumerate(Iterators.partition(1:M, cld(M, ntasks)))
-            Threads.@spawn begin
-                local gp = parts[t]            # different name from the outer variable (shared through the closure otherwise)
-                @inbounds for i in rr, u in 1:nU
-                    gp[u] += c[i] * tab.vals[_index(tab.index, u, i)]
-                end
-            end
-        end
-        gsum = reduce(+, parts)
-        num = sum(c[j] * sum((a * gsum[u] for (u, a) in tab.hterms[j]); init=zero(T)) for j in 1:M)
-        den = sum(c[j] * gsum[tab.sofs[j]] for j in 1:M)
-        push!(out, _norm ? den : num / den)
-    end
-    out
-end
+expectation(sys::ThreeBody, wf, ops::AbstractVector{<:Observable}; kwargs...) = [x[1, 1] for x in matrix_elements(sys, [wf], ops; kwargs...)]
 expectation(sys::ThreeBody, wf, op::Observable; kwargs...) = expectation(sys, wf, [op]; kwargs...)[1]
 
 # --- Variance σ² = ⟨(H−E)ψ|(H−E)ψ⟩/⟨ψ|ψ⟩ (direct 3D quadrature) -----------------------------------------------
@@ -479,7 +499,7 @@ function distribution(sys::ThreeBody, wf, pair::NTuple{2,Int}, Rs::AbstractVecto
     # L ≥ 1 and the Gaussian: pointwise evaluation of the quadrature operators (Σ_M w_M|Ψ^M|² = Σ W_ac f_a f_c; the closed-form denominator also has W)
     general = get(wf, :L, 0) > 0 || any(!iszero, get(wf, :η, [0.0]))
     pt = general ? _point_expansions(sys, wf, logvar, T) : _point_terms(sys, wf, logvar, T; residual=false)
-    den = expectation(sys, wf, [DistancePower(0, 0, 0)]; T=BigFloat, logvar=logvar, _norm=true)[1]
+    den = _matrix_elements(sys, [wf], Observable[]; T=BigFloat, logvar=logvar)[2][1]
     A = _de_half(T, N, 1 / pt.ρmin); Q = _tanhsinh01(T, N)
     out = Vector{BigFloat}(undef, length(Rs))
     Threads.@threads :dynamic for iR in eachindex(Rs)
@@ -1405,20 +1425,4 @@ function _delta12_times_4pi(sys, wf, dr, delta12::Symbol, logvar)
     throw(ArgumentError("delta12 must be :drachman or :closed"))
 end
 
-"""
-    qed_correction(sys, wf; lnk0, α=7.2973525693e-3, N=50, logvar=LogVariable()) -> NamedTuple
-
-Leading QED term of singlet S states of two-electron atoms (arXiv:2301.05442 Eq. 6, infinite nuclear mass):
-δE_QED/α³ = (4Z/3)(19/30 − 2 ln α − ln k₀)⟨δ(r₁)+δ(r₂)⟩ + (164/15 + (14/3) ln α)⟨δ(r₁₂)⟩ − (7/6π)⟨1/r₁₂³⟩_AS.
-The Bethe logarithm ln k₀ is an input. Electron–nucleus δ in closed form; electron–electron δ and AS in Drachman's form (`araki_sucher`).
-"""
-function qed_correction(sys::ThreeBody, wf; lnk0, α=big"7.2973525693e-3", N::Int=50, logvar::LogVariable=LogVariable(),
-                        T::Union{Type,Nothing}=nothing)
-    (sys.masses[1] == "1" && sys.masses[2] == "1" && isinf_mass(sys.masses[3])) ||
-        throw(ArgumentError("qed_correction requires a two-electron atom (1, 1, ∞) in this input order"))
-    q = Dict(t.pow => exact(BigFloat, t.c) for t in sys.terms if t isa PowerTerm)
-    # wrapper of the general qed_leading (the same formula for He with infinite mass). −(7/6π)⟨1/r₁₂³⟩_AS = −(14/3)Q (AS = 4πQ)
-    r = qed_leading(sys, wf; bethe=lnk0, α=α, N=N, logvar=logvar, T=T)
-    (EQED=r.E_over_α3, araki_sucher=4 * BigFloat(Base.MathConstants.pi) * r.Q[(1, 2)], delta12=r.delta_drachman[(1, 2)],
-     delta_nuc=(r.delta[1], r.delta[2]), Z=-q[(-1, 0, 0)], lnk0=BigFloat(lnk0), α=BigFloat(α))
 end

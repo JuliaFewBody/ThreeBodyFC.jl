@@ -529,8 +529,8 @@ end
         d = mktempdir()
         run_fc(he, es; stages=3:3, symmetry=Exchange(+1), io=devnull, T=BigFloat, auto_precision=false, outdir=d)
         wf = load_wavefunction(d, 3)
-        e2 = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ)); basis = ThreeBodyFC._key7.(wf.basis)
-        ψ, _ = ThreeBodyFC._coalescence(basis, e2, wf.c, 2, 0.0, false)
+        e2 = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ)); basis = ThreeBodyFC.Observables._key7.(wf.basis)
+        ψ, _ = ThreeBodyFC.Observables._coalescence(basis, e2, wf.c, 2, 0.0, false)
         r = big(3) // 7
         g = sum(a * r^p * log(r)^q * exp(-κ * r) for ((p, q, κ, _), a) in ψ)
         direct = sum(BigFloat(wf.c[i]) * (t[2] == 0 ? r^t[1] * r^t[3] * r^t[4] * log(r)^t[5] * exp(-(BigFloat(e2.α[t[6]]) + BigFloat(e2.γ[t[6]])) * r) : big(0))
@@ -752,6 +752,19 @@ include("test_order.jl")
     end
 end
 
+@ts "matrix elements between the states of one run (matrix_elements)" begin
+    setprecision(BigFloat, 256) do
+        he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); d = mktempdir()
+        run_fc(he, ExponentSets([2.0, 2.0], [2.0, 0.5], [0.0, 0.0]); stages=1:4, nstates=2, symmetry=Exchange(+1), outdir=d, io=devnull)
+        w = [load_wavefunction(d, 4; state=k) for k in 1:2]
+        ops = [TotalEnergy(), DistancePower(1, 0, 0), DistancePower(0, 1, 0), Delta(1, 3), Cusp(1, 3)]; x = matrix_elements(he, w, ops)
+        for k in 1:2; @test all(abs.(expectation(he, w[k], ops) .- [o[k, k] for o in x]) .< 1e-50); @test abs(x[1][k, k] - w[k].E) < 1e-30; end
+        @test abs(x[1][1, 2]) < 1e-20 && abs(x[1][2, 1]) < 1e-20                      # orthogonal eigenstates
+        @test abs(x[2][1, 2] - x[2][2, 1]) < 1e-50 && abs(x[2][1, 2] - x[3][1, 2]) < 1e-20 && abs(x[2][1, 2]) > 1e-3
+        @test isnan(x[4][1, 2])
+        @test_throws ArgumentError matrix_elements(he, [w[1], load_wavefunction(d, 3)], ops)
+    end
+end
 @ts "expectation values for L ≥ 1 and the r₁₂ Gaussian (H₂⁺ ³P)" begin
     setprecision(BigFloat, 256) do
         sys = ThreeBody(("1836.15267247", "1836.15267247", "1"), coulomb(1, 1, -1))
@@ -806,7 +819,7 @@ end
         d = mktempdir()
         run_fc(he, ExponentSets([2.0, 2.0, 1.0], [2.0, 1.0, 2.0], zeros(3)); stages=2:2, symmetry=Exchange(+1), io=devnull, T=BigFloat, auto_precision=false, outdir=d)
         wf = load_wavefunction(d, 2)
-        a = variance(he, wf; N=30); b = expectation_quad(he, wf, [ThreeBodyFC._Residual(2)]; N=30, T=Float64x4)[1]
+        a = variance(he, wf; N=30); b = expectation_quad(he, wf, [ThreeBodyFC.Observables._Residual(2)]; N=30, T=Float64x4)[1]
         @test abs(b / a.σ2 - 1) < 1e-25
     end
 end
@@ -862,8 +875,8 @@ end
         @test quad_type((c=[big"1e40"],)) == Wide256
         @test quad_type((c=[big"1e80"],)) == Wide512
         @test quad_type((c=[big"1e10"],); floor=Float64x4) == Wide256
-        @test_logs (:warn, r"not enough") ThreeBodyFC._resolve_quad_type(Float64x3, (c=[big"1e40"],))
-        @test_logs ThreeBodyFC._resolve_quad_type(Float64x4, (c=[big"1e40"],))
+        @test_logs (:warn, r"not enough") ThreeBodyFC.Observables._resolve_quad_type(Float64x3, (c=[big"1e40"],))
+        @test_logs ThreeBodyFC.Observables._resolve_quad_type(Float64x4, (c=[big"1e40"],))
         @test_logs (:warn, r"setprecision") quad_type((c=[big"1e300"],)) == BigFloat   # 997 + 64 > 1041, 320
     end
 end
@@ -873,7 +886,7 @@ end
         ref = [(big"1e-3", big"1.2383062367366131660908545625555402465425e+01"), (big"0.5", big"9.6865945577363702097598371490577985618925e-01"),
                (big"3", big"1.7736300177270858116300665880941518456695e-02"), (big"50", big"1.9152291156648741388384930662470855080380e-24")]
         pt = (V = [((-1, 0, 0), big"-2")],)
-        Iof(T) = (o = ThreeBodyFC._prepare_quad(Uehling(1, 3), pt, (1, 2, 3), T); [BigFloat(ThreeBodyFC._uehling_integral(o, T(x / o.x0))) for (x, _) in ref])
+        Iof(T) = (o = ThreeBodyFC.Observables._prepare_quad(Uehling(1, 3), pt, (1, 2, 3), T); [BigFloat(ThreeBodyFC.Observables._uehling_integral(o, T(x / o.x0))) for (x, _) in ref])
         I4, Ib = Iof(Float64x4), Iof(BigFloat)
         @test all(abs(Ib[k] / ref[k][2] - 1) < 1e-39 for k in eachindex(ref))
         @test all(abs(I4[k] - Ib[k]) < 1e-60 for k in eachindex(ref))
