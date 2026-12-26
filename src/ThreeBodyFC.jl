@@ -16,7 +16,7 @@ const Packed = Union{SymPacked,WidePacked}       # symmetric matrices that store
 
 include("integrals.jl")          # lowest layer: element integrals (submodule independent of the FC method)
 using .Integrals
-using .Integrals: _big, _tobig, _abgrid, _split_nodes, _store_get, _store_put!, _workbits, _kq_vector, _towide, _fromwide, elements_by_sets   # internal parts used by assembly and the driver
+using .Integrals: _big, _tobig, _abgrid, _split_nodes, _store_get, _first_alone, _gauss_wide, _store_put!, _workbits, _kq_vector, _towide, _fromwide, elements_by_sets   # internal parts used by assembly and the driver
 import .Integrals: describe      # each layer adds methods to this generic describe
 
 include("angular.jl")          # angular weights for L ≥ 1 (submodule)

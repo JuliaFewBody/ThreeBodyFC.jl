@@ -1410,3 +1410,12 @@ end
         end
     end
 end
+
+@ts "work on all threads with the first call of every kind alone" begin
+    I = ThreeBodyFC.Integrals; n = 50; hits = zeros(Int, n); busy = Threads.Atomic{Int}(0); alone = trues(n)
+    I._first_alone(n, i -> i % 3) do i
+        Threads.atomic_add!(busy, 1); hits[i] += 1; alone[i] = i > 3 || busy[] == 1; Threads.atomic_sub!(busy, 1)
+    end
+    @test all(==(1), hits) && all(alone)
+    I._first_alone(_ -> error(), 0, identity)
+end

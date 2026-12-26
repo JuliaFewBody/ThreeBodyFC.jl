@@ -180,6 +180,23 @@ function _gauss_quad(::Type{WideFloat{D}}, ::Type{T}, Pt::Int, bits::Int, τlo::
 end
 # digits for `bits` bits: a multiple of 5, so that few types are compiled
 _gauss_wide(bits::Int) = WideFloat{5cld(cld(bits - 1, 52) + 1, 5)}
+# working bits of a table: a margin for the downward recurrence (about log₂(aR) bits per step)
+_gauss_prec(::Type{T}, qmin::Int) where {T} = max(_workbits(T), 212) + 64 + 6 * max(0, -qmin)
+_gauss_wide(::Type{T}, qmin::Int) where {T} = _gauss_wide(_gauss_prec(T, qmin) + 40)
+
+"""
+f(i) for i in 1:n on all threads, but the first i of every `kind(i)` alone before the others. When several threads make the first call
+of a function at the same time, Julia 1.12.4 can keep code that puts every wide number on the heap: the tables of eight-lane numbers
+then took 300 times the memory, and the garbage collector stopped all threads for most of the time. (Not seen with 1.12.7.)
+"""
+function _first_alone(f::F, n::Int, kind::K) where {F,K}
+    seen = Set{Any}(); rest = Int[]
+    for i in 1:n
+        k = kind(i); k in seen ? push!(rest, i) : (push!(seen, k); f(i))
+    end
+    Threads.@threads :dynamic for i in rest; f(i); end
+    nothing
+end
 
 """
     gauss_table(T, a, c, η, (pmin, pmax), (qmin, qmax)) -> GaussTable{T}
@@ -191,7 +208,7 @@ function gauss_table(::Type{T}, a::Float64, c::Float64, η::Float64, pr::NTuple{
     a > 0 || throw(ArgumentError("a > 0 required (a=$a)"))
     (η > 0 || c > 0) || throw(ArgumentError("η > 0 or c > 0 required (c=$c, η=$η)"))
     Pt = max(_workbits(T), 212)
-    prec = Pt + 64 + 6 * max(0, -qmin)            # margin for the downward recurrence (about log₂(aR) bits per step)
+    prec = _gauss_prec(T, qmin)
     L = prec * log(2.0) + 60
     # upper end: R where the integrand R^{p+q} e^{−(a+c)R − ηR²} has fallen by e^{−L} from its peak
     Rmax = η > 0 ? max(0.0, -(a + c) / (2η)) + sqrt((L + 4 * (pmax + max(qmax, 0)) + 10) / η) + 1 :
@@ -248,7 +265,7 @@ function gauss_table3(::Type{T}, a::Float64, b::Float64, c::Float64, η::Float64
     a + b > 0 || throw(ArgumentError("a + b > 0 required (a=$a, b=$b)"))
     (η > 0 || c + min(a, b) > 0) || throw(ArgumentError("η > 0 or c + min(a, b) > 0 required (a=$a, b=$b, c=$c, η=$η)"))
     Pt = max(_workbits(T), 212)
-    prec = Pt + 64 + 6 * max(0, -qmin); L = prec * log(2.0) + 60
+    prec = _gauss_prec(T, qmin); L = prec * log(2.0) + 60
     deg = pmax + mmax + 1 + max(qmax, 0); λ = c + min(a, b)        # e^{−āR + |δ|R − cR} = e^{−λR}
     Rmax = η > 0 ? max(0.0, -λ / (2η)) + sqrt((L + 4deg + 10) / η) + 1 : (L + 4deg * log(L)) / λ + 10
     conv(i, m, j) = (p = pmin + i + m - 1 + isodd(m); q = qmin + j - 1; q >= -1 ? p >= 0 : p + q >= -1)   # R^p T_m ~ R^{p+m+1}

@@ -244,7 +244,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
     end
     glist = collect(need)
     gtabs = Vector{GaussTable{T}}(undef, length(glist))
-    Threads.@threads for i in eachindex(glist)
+    _first_alone(length(glist), i -> _gauss_wide(T, glist[i][2][3])) do i
         local g, r_ = glist[i]
         gtabs[i] = gauss_table(T, reinterpret(Float64, g[1]), reinterpret(Float64, g[2]), reinterpret(Float64, g[3]),
                                (r_[1], r_[2]), (r_[3], r_[4]))    # α = β, so e^{−a r₁ − a r₂} = e^{−a s}
@@ -252,7 +252,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
     gtab = Dict(glist[i][1] => gtabs[i] for i in eachindex(glist))
     glist3 = collect(need3)
     gtabs3 = Vector{GaussTable3{T}}(undef, length(glist3))
-    Threads.@threads :dynamic for i in eachindex(glist3)
+    _first_alone(length(glist3), i -> _gauss_wide(T, glist3[i][2][4])) do i
         local g, r_ = glist3[i]
         gtabs3[i] = gauss_table3(T, reinterpret(Float64, g[1]), reinterpret(Float64, g[2]), reinterpret(Float64, g[3]),
                                  reinterpret(Float64, g[4]), (r_[1], r_[2]), r_[3], (r_[4], r_[5]))
