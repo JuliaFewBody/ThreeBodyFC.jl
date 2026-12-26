@@ -162,8 +162,9 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
 - `component_stages` (default none; L ≥ 1, natural parity, the two heavy particles first): a function `n -> (s₀, s₁, …)`. The angular components become
   W_k = R^{L−k} ρ^k with R the vector between particles 1 and 2 and ρ that from their center of mass to particle 3 (`BodyFrame`),
   and W_k gets the functions of stage s_k (0: the seeds; none for a missing or negative s_k). For two heavy particles in the
-  electronic ground state the components with k ≥ 1 enter only through 1/m, and `n -> (n, n - 1, min(1, n - 1))` gives nearly the energy
-  of the full stage n from far fewer functions: at L = 4 about a third. `n -> ntuple(_ -> n, L + 1)` spans the full space of stage n.
+  electronic ground state the components with k ≥ 1 enter only through 1/m, and `n -> (n, n - 1, min(2, n - 1))` gives nearly the energy
+  of the full stage n from far fewer functions: at L = 4 about a third. The error of a component held at a fixed stage does not show in
+  the decrease between stages; for H₂⁺ at L = 4 it is up to 1.4e-14 with stage 1 for k = 2 and below 4e-17 with stage 2. `n -> ntuple(_ -> n, L + 1)` spans the full space of stage n.
   All components are generated (`seed_components=0:L`). Saved wave functions are converted to the components u₁^a u₂^{L−a};
   `StageResult.basis` has k in the place of a.
 - `stage_offsets` (default none): set k uses the functions of stage n + stage_offsets[k] (non-negative integers, one per set), which

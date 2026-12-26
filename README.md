@@ -32,12 +32,13 @@ converged search). Start Julia with threads (`julia -t 16`).
 ### Rotating molecular ions
 
 For two heavy particles and `L ≥ 1`, `component_stages` gives each angular component its own stage. The components are ordered by how weakly they
-couple to the rotation without electronic excitation, so the higher ones need few functions. For H₂⁺ at `L = 4` (ground level, three exponent
-sets, stage 4) 1,169 functions instead of 3,632 raise the energy by 2.0e-14 hartree.
+couple to the rotation without electronic excitation, so the higher ones need few functions. For H₂⁺ at `L = 4` (all 18 vibrational
+levels, 11 exponent sets, stage 6) 12,438 functions agree with calculations with all components within 5e-16 hartree (v = 0–10). With
+`min(1, n - 1)` an error of up to 1.4e-14 hartree remains that does not decrease with the stage.
 
 ```julia
 run_fc(ThreeBody(("1836.152673426", "1836.152673426", "1"), coulomb(1, 1, -1)), es; stages=1:5, L=4, symmetry=Exchange(1),
-       component_stages = n -> (n, n - 1, min(1, n - 1)))
+       component_stages = n -> (n, n - 1, min(2, n - 1)))
 ```
 
 ## Main functions
