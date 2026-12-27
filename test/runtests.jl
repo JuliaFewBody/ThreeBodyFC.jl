@@ -592,6 +592,24 @@ end
     end
 end
 
+@ts "contact densities and cusps with ln(r₁ + w₂ r₂)" begin
+    # r₁ + r₂/4 is proportional to r₂ + 4 r₁: with the light particles exchanged and w₂ → 1/w₂ the functions span the same space
+    ops = [Delta(1, 3), Delta(2, 3), Delta(1, 2), Cusp(1, 3), Cusp(2, 3), Cusp(1, 2)]
+    function q(m, α, β, w2)
+        d = mktempdir(); sys = ThreeBody((m..., "20"), coulomb(-1, -1, 2)); lv = LogVariable(0.0; w2=w2)
+        r = run_fc(sys, ExponentSets(α, β, zeros(2)); stages=3:3, logvar=lv, rule=FCRule(dedup=false), outdir=d, io=devnull)
+        r[1].E, expectation(sys, load_wavefunction(d, 3), ops; logvar=lv)
+    end
+    Ea, a = q(("3", "1"), [5.0, 5.0], [2.0, 1.0], 0.25); Eb, b = q(("1", "3"), [2.0, 1.0], [5.0, 5.0], 4.0)
+    @test abs(Ea - Eb) < 1e-30 && all(abs.(a .- b[[2, 1, 3, 5, 4, 6]]) .< 1e-20 .* abs.(a))
+    # He: the exact cusps are −2, −2, 1/2; ⟨δ(r₁₃)⟩ = 1.8104293, ⟨δ(r₁₂)⟩ = 0.1063454
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); d = mktempdir(); lv = LogVariable(0.0; w2=0.5)
+    run_fc(he, ExponentSets([2.0, 2.0, 1.0], [2.0, 1.0, 2.0], zeros(3)); stages=4:4, logvar=lv, rule=FCRule(dedup=false), outdir=d, io=devnull)
+    x = expectation(he, load_wavefunction(d, 4), ops; logvar=lv)
+    @test abs(x[1] - 1.8104293) < 1e-5 && abs(x[2] - 1.8104293) < 1e-5 && abs(x[3] - 0.1063454) < 1e-4 &&
+          all(abs.(x[4:6] .- [-2, -2, 0.5]) .< [1e-3, 1e-3, 5e-3])          # 1/2 converges slowly, as with w₂ = 1
+end
+
 @ts "saving excited-state wave functions (nstates, load_wavefunction(; state))" begin
     setprecision(BigFloat, 256) do
         sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))

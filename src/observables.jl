@@ -113,8 +113,8 @@ _internal(o::KineticEnergy, π) = o.particle == 0 ? o : KineticEnergy(findfirst(
 _internal(o::DistancePower, π) = (dm = _distance_map(π); p = ntuple(d -> o.pow[dm[d]], 3); DistancePower(p...))
 
 # --- Coalescence (δ and cusp) -----------------------------------------------------------
-# On the line where internal distance d is 0, the other two distances are equal (call them r), and σ = r₁ + r₂ + βσ r₁₂ is
-#   d=1 (r₁=0): σ = (1+βσ) r, d=2 (r₂=0): σ = (1+βσ) r, d=3 (r₁₂=0): σ = 2r.
+# On the line where internal distance d is 0, the other two distances are equal (call them r), and σ = r₁ + w₂ r₂ + βσ r₁₂ is
+#   d=1 (r₁=0): σ = (w₂+βσ) r, d=2 (r₂=0): σ = (1+βσ) r, d=3 (r₁₂=0): σ = (1+w₂) r.
 # A basis function becomes r^p σ^D (ln σ)^j e^{−κr} (0 if the power of the d coordinate is positive). Expanding (ln λr)^j in
 # (ln r)^q gives a one-dimensional expansion (p, q, κ) → coefficient, integrated with
 # G(N, J, κ) = ∫₀^∞ r^N (ln r)^J e^{−κr} dr = d^J/ds^J [Γ(s) κ^{−s}] at s = N+1.
@@ -125,10 +125,10 @@ const _CKey = Tuple{Int,Int,BigFloat,BigFloat}
 """
 Expand the monomial m = (A,B,C,D,R,j) (coefficient a) of exponent set k on the coalescence line of internal distance d into
 one-dimensional terms added to `acc`. The function is r₁^A r₂^B r₁₂^C X^D σ^{−R} (ln σ)^j (ln(r₁+r₂): X = σ, R = 0; split:
-X = s = r₁+r₂). On the line: d = 1, 2: s = r, σ = (1+βσ) r; d = 3: s = σ = 2r.
+X = s = r₁+r₂, w₂ = 1). On the line σ = λσ r (see above); s = r for d = 1, 2 and 2r for d = 3.
 """
 function _restrict!(acc::Dict{_CKey,BigFloat}, m::NTuple{6,Int}, k::Int, a::BigFloat, es::ExponentSets, d::Int,
-                    βσ::Float64, split::Bool)
+                    βσ::Float64, split::Bool, w2::Float64=1.0)
     A, B, C, D, R, j = m
     pw = (A, B, C)
     pw[d] > 0 && return acc
@@ -138,7 +138,7 @@ function _restrict!(acc::Dict{_CKey,BigFloat}, m::NTuple{6,Int}, k::Int, a::BigF
     # coefficients ~1e20 amplify it)
     ex = (BigFloat(es.α[k]), BigFloat(es.β[k]), BigFloat(es.γ[k]))
     κ = sum(ex) - ex[d]
-    λσ = d == 3 ? BigFloat(2) : 1 + BigFloat(βσ)                           # σ = λσ r
+    λσ = d == 3 ? 1 + BigFloat(w2) : (d == 1 ? BigFloat(w2) : BigFloat(1)) + BigFloat(βσ)      # σ = λσ r
     λX = split ? (d == 3 ? BigFloat(2) : BigFloat(1)) : λσ                 # X = λX r
     lλ = log(λσ)
     f = (D >= 0 ? λX^D : inv(λX^(-D))) / λσ^R
@@ -237,7 +237,6 @@ end
 
 "One-dimensional expansions of ψ and ∂ψ/∂r_d on the coalescence line of internal distance d."
 function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::Bool; derivative::Bool=false, ncomp::Int=1, w2::Float64=1.0)
-    isone(w2) || throw(ArgumentError("coalescence quantities (Delta, Cusp) require w₂ = 1"))
     ψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]          # per component a (one for L = 0)
     dψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]
     ψ = ψs[1]; dψ = dψs[1]
@@ -245,7 +244,7 @@ function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::
     for (i, key) in enumerate(basis)
         A, B, C, D, j, k, ac = key
         ci = BigFloat(c[i])
-        _restrict!(ψs[ac+1], (A, B, C, D, 0, j), k, ci, es, d, βσ, split)
+        _restrict!(ψs[ac+1], (A, B, C, D, 0, j), k, ci, es, d, βσ, split, w2)
         derivative || continue
         dψ = dψs[ac+1]
         η = BigFloat(es.η[k])
@@ -258,10 +257,10 @@ function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::
             end
         else
             f = Poly{BigFloat}((A, B, C, D, j) => ci)
-            g = d == 1 ? _d1(f, BigFloat(es.α[k])) : d == 2 ? _d2(f, BigFloat(es.β[k])) : _d12(f, BigFloat(es.γ[k]), bσ, η)
+            g = d == 1 ? _d1(f, BigFloat(es.α[k])) : d == 2 ? _d2(f, BigFloat(es.β[k]), BigFloat(w2)) : _d12(f, BigFloat(es.γ[k]), bσ, η)
             for (m, a) in g
                 m[d] < 0 && continue
-                _restrict!(dψ, (m[1], m[2], m[3], m[4], 0, m[5]), k, a, es, d, βσ, split)
+                _restrict!(dψ, (m[1], m[2], m[3], m[4], 0, m[5]), k, a, es, d, βσ, split, w2)
             end
         end
     end
