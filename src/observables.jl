@@ -62,7 +62,7 @@ struct PotentialEnergy <: Observable end
 """
     Delta(i, j)
 
-Coalescence density ⟨δ³(r_i − r_j)⟩ of two particles (input numbering), from the closed-form one-dimensional integral of ψ
+Coalescence density ⟨δ³(r_i − r_j)⟩ of two particles (input numbering), from the one-dimensional integral of ψ
 restricted to the coalescence line. Works for ln(r₁+r₂) and split log variables.
 """
 struct Delta <: Observable
@@ -74,7 +74,7 @@ end
     Cusp(i, j)
 
 Cusp ν = ⟨δ³(r_ij) ∂/∂r_ij⟩ / ⟨δ³(r_ij)⟩ at coalescence; Kato's value q_i q_j μ_ij for the exact wave function (μ_ij the
-reduced mass). Also for L ≥ 1 and the r₁₂ Gaussian. Meaningless (0/0) for pairs with ⟨δ⟩ = 0 (e.g. triplet electron pairs).
+reduced mass). Also for L ≥ 1 and the r₁₂ Gaussian. NaN for pairs with ⟨δ⟩ = 0 (e.g. triplet electron pairs).
 """
 struct Cusp <: Observable
     pair::NTuple{2,Int}
@@ -117,8 +117,8 @@ _internal(o::DistancePower, π) = (dm = _distance_map(π); p = ntuple(d -> o.pow
 # On the line where internal distance d is 0, the other two distances are equal (call them r), and σ = r₁ + w₂ r₂ + βσ r₁₂ is
 #   d=1 (r₁=0): σ = (w₂+βσ) r, d=2 (r₂=0): σ = (1+βσ) r, d=3 (r₁₂=0): σ = (1+w₂) r.
 # A basis function becomes r^p σ^D (ln σ)^j e^{−κr} (0 if the power of the d coordinate is positive). Expanding (ln λr)^j in
-# (ln r)^q gives a one-dimensional expansion (p, q, κ) → coefficient, integrated with
-# G(N, J, κ) = ∫₀^∞ r^N (ln r)^J e^{−κr} dr = d^J/ds^J [Γ(s) κ^{−s}] at s = N+1.
+# (ln r)^q gives one-dimensional terms (p, q, κ, η) → coefficient. The terms of all functions are few; the states are evaluated at the points of
+# one rule on the line and integrated there (no sum over pairs of terms).
 
 # key of a one-dimensional term (p, q, κ, η): r^p (ln r)^q e^{−κr − ηr²} (η when the r₁₂ Gaussian remains on the coalescence line)
 const _CKey = Tuple{Int,Int,BigFloat,BigFloat}
@@ -151,145 +151,97 @@ function _restrict!(acc::Dict{_CKey,BigFloat}, m::NTuple{6,Int}, k::Int, a::BigF
     acc
 end
 
-"G(N, J, κ) = ∫₀^∞ r^N (ln r)^J e^{−κr} dr (integer N ≥ 0): the J-th derivative of F(s) = exp(g(s)), g = lnΓ(s) − s ln κ, by recurrence."
-function _gint(N::Int, J::Int, κ::BigFloat, ζ::Vector{BigFloat})
-    N >= 0 || throw(ArgumentError("∫ r^$N … diverges"))
-    m = N + 1
-    F0 = factorial(big(N)) / κ^m
-    J == 0 && return F0
-    # g' = ψ(m) − ln κ, g^{(k+1)} = ψ^{(k)}(m) = (−1)^{k+1} k! (ζ(k+1) − Σ_{i<m} i^{−(k+1)})
-    γE = BigFloat(Base.MathConstants.eulergamma)
-    gd = Vector{BigFloat}(undef, J)
-    gd[1] = -γE + sum((inv(BigFloat(i)) for i in 1:m-1); init=BigFloat(0)) - log(κ)
-    for k in 1:J-1
-        gd[k+1] = (-1)^(k + 1) * factorial(big(k)) * (ζ[k+1] - sum((inv(BigFloat(i))^(k + 1) for i in 1:m-1); init=BigFloat(0)))
+"One-dimensional terms of the functions, and of their ∂/∂r_d, on the coalescence line of internal distance d: the distinct terms, and for ψ and ∂ψ/∂r_d of all states the coefficients [state, term, component]."
+function _coalescence(basis, es::ExponentSets, c::AbstractMatrix{T}, d::Int, βσ::Float64, split::Bool; derivative::Bool=false, ncomp::Int=1, w2::Float64=1.0) where {T}
+    M = length(basis); terms = Matrix{Vector{Pair{_CKey,BigFloat}}}(undef, 1 + derivative, M); bσ = BigFloat(βσ)
+    Threads.@threads for i in 1:M
+        local A, B, C, D, j, k, _ = basis[i]; local one_ = BigFloat(1); local η = BigFloat(es.η[k])
+        terms[1, i] = collect(_restrict!(Dict{_CKey,BigFloat}(), (A, B, C, D, 0, j), k, one_, es, d, βσ, split, w2))
+        derivative || continue
+        local g = if split
+            f = Poly6{BigFloat}((A, B, C, D, 0, j) => one_)
+            d == 1 ? _d1(f, BigFloat(es.α[k])) : d == 2 ? _d2(f, BigFloat(es.β[k])) : _d12(f, BigFloat(es.γ[k]), bσ, η)
+        else
+            f = Poly{BigFloat}((A, B, C, D, j) => one_)
+            d == 1 ? _d1(f, BigFloat(es.α[k])) : d == 2 ? _d2(f, BigFloat(es.β[k]), BigFloat(w2)) : _d12(f, BigFloat(es.γ[k]), bσ, η)
+        end
+        local acc = Dict{_CKey,BigFloat}()
+        for (m, a) in g
+            m[d] < 0 && continue       # r^{−1}·(A times a term with A=0) vanishes (the coefficient carries A)
+            _restrict!(acc, split ? m : (m[1], m[2], m[3], m[4], 0, m[5]), k, a, es, d, βσ, split, w2)
+        end
+        terms[2, i] = collect(acc)
     end
-    F = Vector{BigFloat}(undef, J + 1); F[1] = F0           # F[r+1] = F^{(r)}
-    for r in 1:J
-        F[r+1] = sum(binomial(r - 1, k) * gd[k+1] * F[r-k] for k in 0:r-1)
+    number = Dict{_CKey,Int}(); for x in terms, (t, _) in x; get!(number, t, length(number) + 1); end
+    X = [zeros(T, size(c, 1), length(number), ncomp) for _ in 1:1+derivative]
+    for i in 1:M, l in 1:1+derivative, (t, a) in terms[l, i]
+        local u = number[t]; local y = T(a); local x = X[l]
+        @inbounds for n in axes(c, 1); x[n, u, basis[i][7]+1] += c[n, i] * y; end
     end
-    F[J+1]
+    first.(sort!(collect(number); by=last)), X
 end
 
-"G(N, 0, κ, η) for κ ≤ 0 as a matrix [N+1, 1]: G(0) = √(π/η)/2 · e^{z²} erfc(z), z = κ/(2√η), then 2η G(N+1) = N G(N−1) − κ G(N) (+1 for N = 0), where all terms are positive."
-function _gauss_moments_erfc(κ::BigFloat, η::BigFloat, Nmax::Int)
-    z = κ / (2sqrt(η)); e = BigFloat()
-    ccall((:mpfr_erfc, :libmpfr), Cint, (Ref{BigFloat}, Ref{BigFloat}, Int32), e, z, 0)
-    G = zeros(BigFloat, Nmax + 1, 1); G[1] = sqrt(BigFloat(π) / η) / 2 * exp(z^2) * e
-    Nmax >= 1 && (G[2] = (1 - κ * G[1]) / (2η))
-    for N in 1:Nmax-1; G[N+2] = (N * G[N] - κ * G[N+1]) / (2η); end
-    G
-end
-
-"""
-G(N, J, κ, η) = ∫₀^∞ r^N (ln r)^J e^{−κr − ηr²} dr for terms where the r₁₂ Gaussian remains, for all N ≤ Nmax, J ≤ Jmax per (κ, η),
-by the half-line DE rule (r = s·exp(t − e^{−t})), halving the step until all entries change by less than 2^{−(bits − 16)}. κ may be negative (η > 0).
-"""
-function _gauss_moments(κ::BigFloat, η::BigFloat, Nmax::Int, Jmax::Int)
-    Jmax == 0 && κ <= 0 && return _gauss_moments_erfc(κ, η, Nmax)
-    s = max(-κ / (2η), inv(sqrt(η)), BigFloat(1) / 64)      # peak position or width
-    tol = BigFloat(2)^(-(precision(BigFloat) - 16))
-    function sweep(h)
-        S = zeros(BigFloat, Nmax + 1, Jmax + 1)      # not G: that would be the variable of the enclosing function
-        t = -BigFloat(7)
-        while t <= 6
-            e = exp(-t); x = s * exp(t - e); w = h * s * (1 + e) * exp(t - e) * exp(-(κ + η * x) * x)
-            if w != 0
-                lx = log(x); xn = w
-                for N in 0:Nmax
-                    lj = xn
-                    for J in 0:Jmax; S[N+1, J+1] += lj; lj *= lx; end
-                    xn *= x
+# ∫₀^∞ r² Σ_acs w_acs r^s f_a g_c dr of every state for (f, g) = (ψ, ψ) and (ψ, ∂ψ/∂r_d); W = [(a, c, s, w)]. Half-line DE rule r = s·exp(t − e^{−t}),
+# whose step is halved until the values change by less than half of the digits (the error squares with every halving) or by no more than the rounding
+# errors, estimated from the same integral with the absolute values of all terms; 0 where ∫ r² ψ² is not larger than these (two particles that cannot meet).
+function _line_values(terms::Vector{_CKey}, X::Vector{Array{T,3}}, W) where {T}
+    exps = unique((t[3], t[4]) for t in terms); set = [findfirst(==((t[3], t[4])), exps) for t in terms]; pw = [t[1] for t in terms]; lg = [t[2] for t in terms]
+    len = T(maximum(κ > 0 ? inv(κ) : -κ / (2η) + inv(sqrt(η)) for (κ, η) in exps)); ex = [(T(κ), T(η)) for (κ, η) in exps]
+    lo, hi = min(0, minimum(pw)), max(maximum(pw), maximum(w[3] for w in W)); nv, nt, nc = size(X[1]); sizes = [abs.(Float64.(x)) for x in X]
+    w = [Dict{Int,T}() for _ in 1:nc, _ in 1:nc]; for (a, c, s, x) in W; w[a+1, c+1][s] = get(w[a+1, c+1], s, zero(T)) + T(x); end          # r^s → w_acs
+    function sweep(ts)          # sums over the points ts
+        parts = Vector{Array{T,3}}(undef, length(ts))
+        Threads.@threads :dynamic for m in eachindex(ts)
+            local t = T(ts[m]); local r = len * exp(t - exp(-t)); local lr = log(r); local ri = inv(r); local out = zeros(T, nv, length(X), 2)          # values, sizes
+            local e = [exp(-(κ + η * r) * r) for (κ, η) in ex]
+            local rp = Vector{T}(undef, hi - lo + 1); rp[1-lo] = one(T)
+            for p in 1:hi; rp[p-lo+1] = rp[p-lo] * r; end
+            for p in -1:-1:lo; rp[p-lo+1] = rp[p-lo+2] * ri; end
+            local f = [zeros(T, nv, nc) for _ in X]; local b = [zeros(nv, nc) for _ in X]          # the functions; the sums of |terms|
+            @inbounds for u in 1:nt
+                local y = e[set[u]] * rp[pw[u]-lo+1]; for _ in 1:lg[u]; y *= lr; end; local ay = abs(Float64(y))
+                for l in eachindex(X), a in 1:nc
+                    local x, z, q, g = X[l], f[l], sizes[l], b[l]
+                    for n in 1:nv; z[n, a] += x[n, u, a] * y; g[n, a] += q[n, u, a] * ay; end
                 end
             end
-            t += h
+            local v = (1 + exp(-t)) * r^3; local h, k = zeros(T, nv), zeros(T, nv)          # dr = r (1 + e^{−t}) dt
+            @inbounds for c in 1:nc          # h = Σ_a w_ac(r) f_a, then h · g_c
+                fill!(h, zero(T)); fill!(k, zero(T))
+                for a in 1:nc
+                    isempty(w[a, c]) && continue
+                    local y = v * sum(x * rp[s-lo+1] for (s, x) in w[a, c]); local ay = v * sum(abs(x) * rp[s-lo+1] for (s, x) in w[a, c])
+                    for n in 1:nv; h[n] += y * f[1][n, a]; k[n] += ay * T(b[1][n, a]); end
+                end
+                for l in eachindex(X), n in 1:nv; out[n, l, 1] += h[n] * f[l][n, c]; out[n, l, 2] += k[n] * T(b[l][n, c]); end
+            end
+            parts[m] = out
         end
-        S
+        reduce(+, parts)
     end
-    h = BigFloat(1) / 16; G = sweep(h)
+    h = 1 / 16; tol = T(2)^(-(precision(T) ÷ 2)); noise = T(2)^(10 - precision(T)); sums = sweep(-6:h:6); vals = sums * T(h)
     while true
-        h /= 2; G2 = sweep(h)
-        maximum(abs(G2[i] - G[i]) / max(abs(G2[i]), floatmin(Float64)) for i in eachindex(G)) < tol && return G2
-        h < BigFloat(2)^-14 && error("G(N,J,κ,η) does not converge (κ=$κ, η=$η)")
-        G = G2
+        sums += sweep(-6+h/2:h:6); h /= 2; new = sums * T(h)
+        all(abs(new[n, l, 1] - vals[n, l, 1]) <= max(tol * abs(new[n, l, 1]), noise * new[n, l, 2]) for n in 1:nv, l in eachindex(X)) &&
+            return [abs(new[n, 1, 1]) <= noise * new[n, 1, 2] ? zero(T) : new[n, l, 1] for n in 1:nv, l in eachindex(X)]
+        h < 1e-3 && error("the integral on the coalescence line does not converge")
+        vals = new
     end
 end
 
-"G(N, J, κ, η) of every sum of two of the (κ, η) in `exps`, as (κ, η) → matrix [N+1, J+1] for N ≤ Nmax, J ≤ Jmax."
-function _line_integrals(exps, Nmax::Int, Jmax::Int)
-    sums = unique((a[1] + b[1], a[2] + b[2]) for a in exps for b in exps); tabs = Vector{Matrix{BigFloat}}(undef, length(sums))
-    ζ = [k >= 2 ? (z = BigFloat(); ccall((:mpfr_zeta_ui, :libmpfr), Cint, (Ref{BigFloat}, Culong, Int32), z, k, 0); z) : BigFloat(0) for k in 1:max(Jmax, 1)]
-    Threads.@threads :dynamic for i in eachindex(sums)
-        local κ, η = sums[i]
-        tabs[i] = iszero(η) ? [_gint(N, J, κ, ζ) for N in 0:Nmax, J in 0:Jmax] : _gauss_moments(κ, η, Nmax, Jmax)
-    end
-    Dict(zip(sums, tabs))
-end
-
-"One-dimensional ⟨a|b⟩: Σ a_x b_y G(2 + p_x + p_y + shift, q_x + q_y, κ_x + κ_y, η_x + η_y) (r² is the 3D volume element at coalescence; shift is the power of the angular weight for L ≥ 1)."
-function _pair_sum(a::Dict{_CKey,BigFloat}, b::Dict{_CKey,BigFloat}, G; shift::Int=0)
-    acc = BigFloat(0)
-    for ((p1, q1, k1, η1), x) in a, ((p2, q2, k2, η2), y) in b
-        N = 2 + p1 + p2 + shift; N >= 0 || throw(ArgumentError("∫ r^$N … diverges"))
-        acc += x * y * G[(k1 + k2, η1 + η2)][N+1, q1+q2+1]
-    end
-    acc
-end
-
-"One-dimensional expansions of ψ and ∂ψ/∂r_d on the coalescence line of internal distance d."
-function _coalescence(basis, es::ExponentSets, c, d::Int, βσ::Float64, split::Bool; derivative::Bool=false, ncomp::Int=1, w2::Float64=1.0)
-    ψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]          # per component a (one for L = 0)
-    dψs = [Dict{_CKey,BigFloat}() for _ in 1:ncomp]
-    ψ = ψs[1]; dψ = dψs[1]
-    bσ = BigFloat(βσ)
-    for (i, key) in enumerate(basis)
-        A, B, C, D, j, k, ac = key
-        ci = BigFloat(c[i])
-        _restrict!(ψs[ac+1], (A, B, C, D, 0, j), k, ci, es, d, βσ, split, w2)
-        derivative || continue
-        dψ = dψs[ac+1]
-        η = BigFloat(es.η[k])
-        if split
-            f6 = Poly6{BigFloat}((A, B, C, D, 0, j) => ci)
-            g6 = d == 1 ? _d1(f6, BigFloat(es.α[k])) : d == 2 ? _d2(f6, BigFloat(es.β[k])) : _d12(f6, BigFloat(es.γ[k]), bσ, η)
-            for (m, a) in g6
-                m[d] < 0 && continue       # r^{−1}·(A times a term with A=0) vanishes (the coefficient carries A)
-                _restrict!(dψ, m, k, a, es, d, βσ, split)
-            end
-        else
-            f = Poly{BigFloat}((A, B, C, D, j) => ci)
-            g = d == 1 ? _d1(f, BigFloat(es.α[k])) : d == 2 ? _d2(f, BigFloat(es.β[k]), BigFloat(w2)) : _d12(f, BigFloat(es.γ[k]), bσ, η)
-            for (m, a) in g
-                m[d] < 0 && continue
-                _restrict!(dψ, (m[1], m[2], m[3], m[4], 0, m[5]), k, a, es, d, βσ, split, w2)
-            end
-        end
-    end
-    ψs, dψs
-end
-
-# Values of δ or the cusp for all states; S = ⟨ψ|ψ⟩ of each in the element measure. With the components f_a of ψ on the line where the two particles
-# meet, ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² S) (the elements drop 8π²; for L ≥ 1 averaged over M, the factors 1/(2L+1) cancel). Only the terms of the
-# angular weight W_ac with power 0 in the distance of the pair survive; all vanish for unnatural parity. For the cusp the derivatives of the angular
-# part vanish in the spherical average around the line.
-function _coalescence_values(op::_Coalescence, wfs, basis, es::ExponentSets, hd::HamiltonianData, π, logvar::LogVariable, S)
-    L = hd.L; d = findfirst(==(findfirst(==(op.pair), _PAIR_PARTICLES)), _distance_map(π))          # input pair → internal distance
-    ncomp = L == 0 ? 1 : _maxcomp(hd) + 1; nv = length(wfs); fs = Vector{NTuple{2,Vector{Dict{_CKey,BigFloat}}}}(undef, nv)
-    Threads.@threads :dynamic for n in 1:nv
-        fs[n] = _coalescence(basis, es, wfs[n].c, d, logvar.βσ, logvar.split; derivative=op isa Cusp, ncomp=ncomp, w2=logvar.w2)
-    end
-    W = [(a, c, sum(pw), BigFloat(w)) for a in 0:ncomp-1 for c in 0:ncomp-1
-         for (pw, w) in (L == 0 ? [((0, 0, 0), 1)] : Angular.angular_weight(L, a, c; unnatural=hd.unnatural)) if pw[d] == 0]
-    ks = unique(k for f in fs for g in f for x in g for k in keys(x)); pmax, jmax = maximum(k -> k[1], ks; init=0), maximum(k -> k[2], ks; init=0)
-    G = _line_integrals(unique((k[3], k[4]) for k in ks), 2 + 2pmax + maximum(w -> w[3], W; init=0), 2jmax)
-    line(f, g) = sum((w * _pair_sum(f[a+1], g[c+1], G; shift=s) for (a, c, s, w) in W); init=BigFloat(0))      # Σ_ac ∫ r² f_a g_c W_ac dr
-    out = Vector{BigFloat}(undef, nv)
-    Threads.@threads :dynamic for n in 1:nv
-        local ψ, dψ = fs[n]; local x = line(ψ, ψ)
-        out[n] = op isa Delta ? x / (2 * BigFloat(Base.MathConstants.pi) * BigFloat(S[n])) : line(ψ, dψ) / x
-    end
-    L > 0 && any(isnan, out) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
-    out
+# ⟨δ⟩ and the cusp (`derivative`) of all states for one pair; S = ⟨ψ|ψ⟩ of each in the element measure. With the components f_a of ψ on the line where
+# the two particles meet, ⟨δ⟩ = 4π ∫ r² ψ² dr / (8π² S) (the elements drop 8π²; for L ≥ 1 averaged over M, the factors 1/(2L+1) cancel). Only the
+# terms of the angular weight W_ac with power 0 in the distance of the pair survive; all vanish for unnatural parity. For the cusp the derivatives
+# of the angular part vanish in the spherical average around the line.
+function _coalescence_values(pair::NTuple{2,Int}, derivative::Bool, c::Matrix{T}, basis, es::ExponentSets, hd::HamiltonianData, π, logvar::LogVariable, S::Vector{T}) where {T}
+    L = hd.L; d = findfirst(==(findfirst(==(pair), _PAIR_PARTICLES)), _distance_map(π)); nv = length(S)          # input pair → internal distance
+    ncomp = L == 0 ? 1 : _maxcomp(hd) + 1
+    W = [(a, b, sum(pw), BigFloat(w)) for a in 0:ncomp-1 for b in 0:ncomp-1
+         for (pw, w) in (L == 0 ? [((0, 0, 0), 1)] : Angular.angular_weight(L, a, b; unnatural=hd.unnatural)) if pw[d] == 0]
+    terms, X = _coalescence(basis, es, c, d, logvar.βσ, logvar.split; derivative=derivative, ncomp=ncomp, w2=logvar.w2)
+    x = isempty(W) || isempty(terms) ? zeros(T, nv, 1 + derivative) : _line_values(terms, X, W)
+    derivative && isempty(W) && throw(ArgumentError("Cusp: the coalescence density vanishes identically (e.g. unnatural parity)"))
+    x[:, 1] ./ (2 * T(Base.MathConstants.pi) .* S), derivative ? x[:, 2] ./ x[:, 1] : fill(T(NaN), nv)
 end
 
 """
@@ -313,7 +265,7 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
     end
     π = hasproperty(wf, :order) ? wf.order : (1, 2, 3); sysi = π == (1, 2, 3) ? sys : permute(sys, π)
     es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
-    products = _key7.(wf.basis); basis = products; nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false); c = T[w.c[i] for w in wfs, i in eachindex(basis)]
+    products = _key7.(wf.basis); basis = products; nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false); c = T[w.c[i] for w in wfs, i in eachindex(basis)]; cp = c
     hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un)
     if components && L > un && eltype(wf.c) <: Union{WideFloat,BigFloat} && !any(m -> isinf(exact(Float64, m)), sysi.masses[1:2])
         hb = HamiltonianData(sysi, logvar, T; L=L, unnatural=un, body=true); bits = min(minimum(w -> minimum(precision, w.c), wfs), T === BigFloat ? precision(BigFloat) : precision(T))
@@ -338,7 +290,11 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
     for (k, o) in enumerate(table); out[o] .= sums[k] ./ (norm .* norm'); end
     S = [S[n, n] for n in 1:nv]
     setprecision(BigFloat, max(precision(BigFloat), T === BigFloat ? 0 : precision(T))) do          # the coefficients cancel: never fewer bits than the states
-        for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, products, es, hd, π, logvar, S)); out[o][n, n] = x; end
+        rest = setdiff(eachindex(ops), table)
+        for pair in unique(ops[o].pair for o in rest)
+            local o_ = filter(o -> ops[o].pair == pair, rest); local x = _coalescence_values(pair, any(o -> ops[o] isa Cusp, o_), cp, products, es, hd, π, logvar, S)
+            for o in o_, n in 1:nv; out[o][n, n] = x[ops[o] isa Cusp ? 2 : 1][n]; end
+        end
     end
     out, S
 end

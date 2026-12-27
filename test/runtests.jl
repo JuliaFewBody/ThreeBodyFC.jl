@@ -563,9 +563,9 @@ end
         run_fc(he, es; stages=3:3, symmetry=Exchange(+1), io=devnull, T=BigFloat, auto_precision=false, outdir=d)
         wf = load_wavefunction(d, 3)
         e2 = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ)); basis = ThreeBodyFC.Observables._key7.(wf.basis)
-        ψ = ThreeBodyFC.Observables._coalescence(basis, e2, wf.c, 2, 0.0, false)[1][1]
+        terms, X = ThreeBodyFC.Observables._coalescence(basis, e2, permutedims(BigFloat.(wf.c)), 2, 0.0, false)
         r = big(3) // 7
-        g = sum(a * r^p * log(r)^q * exp(-κ * r) for ((p, q, κ, _), a) in ψ)
+        g = sum(X[1][1, u, 1] * r^p * log(r)^q * exp(-κ * r) for (u, (p, q, κ, _)) in enumerate(terms))
         direct = sum(BigFloat(wf.c[i]) * (t[2] == 0 ? r^t[1] * r^t[3] * r^t[4] * log(r)^t[5] * exp(-(BigFloat(e2.α[t[6]]) + BigFloat(e2.γ[t[6]])) * r) : big(0))
                      for (i, t) in enumerate(basis))
         @test abs(g / direct - 1) < 1e-60
@@ -624,15 +624,30 @@ end
     end
 end
 
-@ts "one-dimensional integrals with a Gaussian" begin
+@ts "integrals on the coalescence line" begin
+    # f = Σ_t x_t r^p (ln r)^q e^{−κr − ηr²}: ∫ r² f² dr against closed forms, for a narrow peak (large r, large η) and for functions of very different size
     setprecision(BigFloat, 256) do
-        for (κ, η) in ((big"-68.75", big"4.5"), (big"-31.2", big"7.7"), (big"0.0", big"0.8"), (big"3.1", big"2.25"), (big"27.0", big"0.05"))
-            G = ThreeBodyFC.Observables._gauss_moments(κ, η, 12, 1)              # by quadrature; the recurrence and the error function are exact
-            @test all(abs(2η * G[N+2, 1] - N * G[N, 1] + κ * G[N+1, 1]) < 1e-55 * (N * G[N, 1] + abs(κ) * G[N+1, 1]) for N in 1:11)
-            @test abs(2η * G[2, 1] + κ * G[1, 1] - 1) < 1e-55 * max(1, abs(κ) * G[1, 1])
-            κ <= 0 && @test maximum(abs.(ThreeBodyFC.Observables._gauss_moments(κ, η, 12, 0)[:, 1] ./ G[:, 1] .- 1)) < 1e-55
+        v(ts, xs) = ThreeBodyFC.Observables._line_values(ts, [reshape(BigFloat.(xs), 1, :, 1)], [(0, 0, 0, big"1.0")])[1, 1]
+        for (p, κ) in ((0, big"0.003"), (4, big"1.7"), (30, big"800.0"))
+            @test abs(v([(p, 0, κ, big"0.0")], [1]) * (2κ)^(2p + 3) / factorial(big(2p + 2)) - 1) < 1e-60
+        end
+        a, b = big"0.01", big"900.0"          # (e^{−ar} + e^{−br})²
+        @test abs(v([(0, 0, a, big"0.0"), (0, 0, b, big"0.0")], [1, 1]) / (2 / (2a)^3 + 4 / (a + b)^3 + 2 / (2b)^3) - 1) < 1e-60
+        γE = BigFloat(Base.MathConstants.eulergamma); ψ3 = big"1.5" - γE          # ∫ r² ln² r e^{−2r} dr = Γ(3)/8 ((ψ(3) − ln 2)² + ψ′(3))
+        @test abs(v([(0, 1, big"1.0", big"0.0")], [1]) / (((ψ3 - log(big(2)))^2 + big(π)^2 / 6 - big"1.25") / 4) - 1) < 1e-60
+        @test abs(v([(0, 0, big"1.0", big"0.0"), (0, 0, big"1.0" + big"1e-30", big"0.0")], [1, -1])) < 1e-59          # nearly equal terms
+        for (κ, η) in ((big"-68.75", big"4.5"), (big"0.0", big"0.8"), (big"27.0", big"0.05"))          # with M_N = ∫ r^N e^{−2κr − 2ηr²}: 4η M₄ = 3 M₂ − 2κ M₃
+            m2, m4 = v([(0, 0, κ, η)], [1]), v([(1, 0, κ, η)], [1]); m3 = (v([(0, 0, κ, η), (1, 0, κ, η)], [1, 1]) - m2 - m4) / 2
+            @test abs(4η * m4 - 3m2 + 2κ * m3) < 1e-55 * (3m2 + 2abs(κ) * m3)
         end
     end
+end
+
+@ts "two electrons that cannot meet (triplet)" begin
+    he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); d = mktempdir()
+    run_fc(he, ExponentSets([2.0, 1.0], [1.0, 2.0], [0.0, 0.0]); stages=2:2, symmetry=Exchange(-1), io=devnull, outdir=d)
+    δ, ν, δ13 = expectation(he, load_wavefunction(d, 2), [Delta(1, 2), Cusp(1, 2), Delta(1, 3)])
+    @test iszero(δ) && isnan(ν) && δ13 > 1
 end
 
 @ts "δ with Gaussian bases and L ≥ 1 (H₂⁺, 1810.07929 Table II)" begin
