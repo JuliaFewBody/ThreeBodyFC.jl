@@ -20,13 +20,63 @@ struct BodyFrame{T}
     w::NTuple{2,Rational{BigInt}}       # w₁, w₂
     wT::NTuple{2,T}
     invm::NTuple{2,T}                   # 1/m₁, 1/m₂
-    invg::T                             # 1/(m₁+m₂) + 1/m₃
+    invg::NTuple{2,T}                   # wᵢ/mᵢ + 1/m₃ (= 1/(m₁+m₂) + 1/m₃ for both)
+    d12::T                              # w₁/m₁ − w₂/m₂ (= 0)
 end
 function BodyFrame(sys::ThreeBody, ::Type{T}) where {T}
     any(m -> isinf(exact(Float64, m)), sys.masses[1:2]) && throw(ArgumentError("component_stages requires finite masses of particles 1 and 2"))
     m1, m2 = _rat(sys.masses[1]), _rat(sys.masses[2]); m3 = exact(T, sys.masses[3]); q(x) = T(numerator(x)) / T(denominator(x))
     w = (m1 // (m1 + m2), m2 // (m1 + m2))
-    BodyFrame{T}(w, q.(w), (q(1 // m1), q(1 // m2)), q(1 // (m1 + m2)) + (isinf(m3) ? zero(T) : inv(m3)))
+    g = q(1 // (m1 + m2)) + (isinf(m3) ? zero(T) : inv(m3))
+    BodyFrame{T}(w, q.(w), (q(1 // m1), q(1 // m2)), (g, g), zero(T))
+end
+"The part of particle i in the kinetic energy: the other two masses infinite, the components (w₁, w₂) unchanged."
+function _one_particle(b::BodyFrame{T}, i::Int, invm3::T) where {T}
+    i == 3 && return BodyFrame{T}(b.w, b.wT, (zero(T), zero(T)), (invm3, invm3), zero(T))
+    x = b.wT[i] * b.invm[i]; at_i(v) = ntuple(j -> j == i ? v : zero(T), 2)
+    BodyFrame{T}(b.w, b.wT, at_i(b.invm[i]), at_i(x), i == 1 ? x : -x)
+end
+"Coefficients on the components W_k → keys and coefficients on 𝒴_a."
+function _to_products(basis::Vector{Key}, c::AbstractVector{T}, hd) where {T}
+    L = hd.L; W = [[T(numerator(x)) / T(denominator(x)) for x in Angular.body_coefficients(L, k, hd.body.w)] for k in 0:L]
+    d = Dict{Key,T}()
+    for (t, x) in zip(basis, c), a in 0:L; key = Key((t[1:6]..., a)); d[key] = get(d, key, zero(T)) + W[t[7]+1][a+1] * x; end
+    ks = sort!(collect(keys(d))); ks, T[d[k] for k in ks]
+end
+"""
+The inverse of `_to_products` for several functions with the same keys: keys on W_k and coefficients c[function, key]. Coefficients that are 0
+for every function up to the rounding of `bits` bits are left out.
+"""
+function _from_products(basis::Vector{Key}, cs::Matrix{T}, L::Int, w, bits::Int) where {T}
+    B = [x for k in 0:L for x in Angular.body_coefficients(L, k, w)]; q(x) = T(numerator(x)) / T(denominator(x))
+    V = q.(_rational_inverse(permutedims(reshape(B, L + 1, L + 1))))                                  # c_k = Σ_a c_a V[a, k]
+    at = Dict{NTuple{6,Int},Vector{Int}}()                                                             # function → its columns, a = 0..L (0: absent)
+    for (i, t) in enumerate(basis); get!(() -> zeros(Int, L + 1), at, t[1:6])[t[7]+1] = i; end
+    fs = sort!(collect(keys(at))); nv = size(cs, 1); tol = T(2)^(-(bits - 20)); kept = [Tuple{Key,Vector{T}}[] for _ in fs]
+    Threads.@threads for f in eachindex(fs)
+        local col = at[fs[f]]
+        for k in 0:L
+            local y = zeros(T, nv); local big = false
+            for v in 1:nv
+                local size = zero(T)
+                for a in 0:L
+                    col[a+1] == 0 && continue
+                    local x = cs[v, col[a+1]] * V[a+1, k+1]; y[v] += x; size += abs(x)
+                end
+                big |= abs(y[v]) > tol * size
+            end
+            big && push!(kept[f], (Key((fs[f]..., k)), y))
+        end
+    end
+    r = reduce(vcat, kept); first.(r), reduce(hcat, last.(r); init=Matrix{T}(undef, nv, 0))
+end
+function _rational_inverse(A::Matrix{Rational{BigInt}})
+    n = size(A, 1); M = [A [big(i == j) // 1 for i in 1:n, j in 1:n]]
+    for j in 1:n
+        p = findfirst(i -> !iszero(M[i, j]), j:n) + j - 1; M[[j, p], :] = M[[p, j], :]; M[j, :] .//= M[j, j]
+        for i in 1:n; i == j || iszero(M[i, j]) || (M[i, :] .-= M[i, j] .* M[j, :]); end
+    end
+    M[:, n+1:2n]
 end
 "The Hamiltonian in the working precision T (independent of the system object; built once per precision)."
 struct HamiltonianData{T}
@@ -219,15 +269,17 @@ The same-component part is added to `out`; the neighbor expansions are returned.
 Components W_k (`hd.body`): with p₁ = f₁/r₁, p₂ = f₂/r₂, p₁₂ = f₁₂/r₁₂ and 1/g = 1/(m₁+m₂) + 1/m₃,
   same component: −(L−k) [w₂p₁/m₁ + w₁p₂/m₂ + (1/m₁ + 1/m₂) p₁₂] − k (p₁ + p₂)/g
   W_{k+1}: (L−k) (p₁/m₁ − p₂/m₂),   W_{k−1}: k (w₂p₁ − w₁p₂)/g
+For one particle alone (`_one_particle`; w₁, w₂ are not of its masses) 1/g is wᵢ/mᵢ + 1/m₃ in the terms with pᵢ, and W_{k−1} has also k (w₁/m₁ − w₂/m₂) p₁₂.
 """
 function _angular_terms!(out::Dict{K,T}, f::Dict{K,T}, hd::HamiltonianData{T}, α::T, β::T, γ::T, a::Int, η::T=zero(T)) where {K,T}
     p = Int(hd.unnatural); b = hd.L - p - a; d1 = a + p; d2 = b + p; o = one(T)
     f1r = _shift(_d1(f, α), -1, 0, 0, 0, o); f2r = _shift(_d2(f, β, hd.w2), 0, -1, 0, 0, o); f12r = _shift(_d12(f, γ, hd.βσ, η), 0, 0, -1, 0, o)
     nb = Tuple{Int,Dict{K,T}}[]
     if hd.body !== nothing
-        (; wT, invm, invg) = hd.body
-        _addall!(out, f1r, -(b * wT[2] * invm[1] + a * invg)); _addall!(out, f2r, -(b * wT[1] * invm[2] + a * invg)); _addall!(out, f12r, -b * (invm[1] + invm[2]))
-        a >= 1 && (w = empty(f); _addall!(w, f1r, a * wT[2] * invg); _addall!(w, f2r, -a * wT[1] * invg); push!(nb, (a - 1, w)))
+        (; wT, invm, invg, d12) = hd.body
+        _addall!(out, f1r, -(b * wT[2] * invm[1] + a * invg[1])); _addall!(out, f2r, -(b * wT[1] * invm[2] + a * invg[2])); _addall!(out, f12r, -b * (invm[1] + invm[2]))
+        a >= 1 && (w = empty(f); _addall!(w, f1r, a * wT[2] * invg[1]); _addall!(w, f2r, -a * wT[1] * invg[2]);
+                    iszero(d12) || _addall!(w, f12r, a * d12); push!(nb, (a - 1, w)))
         b >= 1 && (w = empty(f); _addall!(w, f1r, b * invm[1]); _addall!(w, f2r, -b * invm[2]); push!(nb, (a + 1, w)))
         return nb
     end

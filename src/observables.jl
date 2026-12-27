@@ -20,7 +20,7 @@ using ..Integrals: IntegralContext, KernelQuadrature
 import ..Integrals: describe
 using ..ThreeBodyFC: ThreeBody, PowerTerm, exact, inverse_masses, permute, _distance_map, _PAIR_PARTICLES,                 # the system
     ExponentSets, LogVariable, Key, Mono, Mono6, Poly, Poly6, _gaussian, _d1, _d2, _d12,                                   # the functions
-    HamiltonianData, apply_H, kinetic_terms, _maxcomp,                                                                     # H on a function
+    HamiltonianData, apply_H, kinetic_terms, _maxcomp, _one_particle, _from_products,                                      # H on a function
     close_exponent_sets!, ElementTable, _element_table, _element_table_direct, _compute_elements!, _index, _nshifts, _raised_type        # the element table
 
 # keys of wave functions saved without components are 6-tuples (L = 0)
@@ -105,7 +105,8 @@ function apply_op(o::KineticEnergy, hd::HamiltonianData{T}, es::ExponentSets, ke
     # 1/μᵢ = 1/mᵢ + 1/m₃: the part of one particle has the masses of the other two infinite
     i3 = hd.invm3; inv = ((hd.invμ1, hd.invμ2, i3), (hd.invμ1 - i3, zero(T), zero(T)), (zero(T), hd.invμ2 - i3, zero(T)), (i3, i3, i3))[o.particle+1]
     h0 = HamiltonianData{T}(inv..., Tuple{NTuple{3,Int},T}[], Tuple{NTuple{3,Int},NTuple{3,Float64},T}[],
-                            hd.βσ, hd.split, hd.L, hd.unnatural, hd.w2)   # keep unnatural (else the neighbor component a+1 is generated) and w₂
+                            hd.βσ, hd.split, hd.L, hd.unnatural, hd.w2,  # keep unnatural (else the neighbor component a+1 is generated) and w₂
+                            hd.body === nothing || o.particle == 0 ? hd.body : _one_particle(hd.body, o.particle, i3))
     apply_H(h0, es, key)
 end
 _internal(o::Observable, π) = o
@@ -301,19 +302,24 @@ basis). The table of elements is made once for all operators and states. The dia
 matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVector{<:Observable}; kwargs...) = _matrix_elements(sys, wfs, ops; kwargs...)[1]
 # the matrices, and ⟨ψ|ψ⟩ of every state in the element measure
 function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVector{<:Observable}; T::Union{Type,Nothing}=nothing,
-                          logvar::LogVariable=LogVariable(), engine=nothing, ntasks::Int=Threads.nthreads())
+                          logvar::LogVariable=LogVariable(), engine=nothing, ntasks::Int=Threads.nthreads(), components::Bool=true)
     wf = first(wfs); same(w) = all(k -> isequal(get(w, k, nothing), get(wf, k, nothing)), (:basis, :α, :β, :γ, :η, :order, :L, :unnatural))
     all(same, wfs) || throw(ArgumentError("the wave functions do not have the same basis"))
     all(w -> length(w.c) == length(w.basis), wfs) || throw(ArgumentError("the numbers of coefficients and basis functions differ"))
     if T === nothing
         Tn = _raised_type(Wide256, maximum(w -> max(precision(BigFloat), eltype(w.c) <: Union{WideFloat,BigFloat} ? maximum(precision, w.c) : 0), wfs))
-        v, S = _matrix_elements(sys, wfs, ops; T=Tn, logvar=logvar, engine=engine, ntasks=ntasks)
+        v, S = _matrix_elements(sys, wfs, ops; T=Tn, logvar=logvar, engine=engine, ntasks=ntasks, components=components)
         return Tn === BigFloat ? (v, S) : ([BigFloat.(x; precision=precision(Tn)) for x in v], BigFloat.(S; precision=precision(Tn)))
     end
     π = hasproperty(wf, :order) ? wf.order : (1, 2, 3); sysi = π == (1, 2, 3) ? sys : permute(sys, π)
     es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
-    basis = _key7.(wf.basis); M = length(basis); nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false)
-    hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un); close_exponent_sets!(hd, es, basis)
+    products = _key7.(wf.basis); basis = products; nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false); c = T[w.c[i] for w in wfs, i in eachindex(basis)]
+    hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un)
+    if components && L > 0 && !un && eltype(wf.c) <: Union{WideFloat,BigFloat} && !any(m -> isinf(exact(Float64, m)), sysi.masses[1:2])
+        hb = HamiltonianData(sysi, logvar, T; L=L, body=true); bits = min(minimum(w -> minimum(precision, w.c), wfs), T === BigFloat ? precision(BigFloat) : precision(T))
+        b, x = _from_products(basis, c, L, hb.body.w, bits); length(b) < length(basis) && ((hd, basis, c) = (hb, b, x))      # runs with `component_stages`: far fewer functions
+    end
+    close_exponent_sets!(hd, es, basis); M = length(basis)
     ctx = IntegralContext(T, engine === nothing ? KernelQuadrature(T) : engine, logvar)
     # The operators that act on the functions, one after the other in every column of one table; terms from[k, j]+1:from[k+1, j] belong to operator k.
     table = findall(o -> !(o isa _Coalescence), ops); acts = [_internal(ops[k], π) for k in table]
@@ -323,16 +329,16 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
         Oφ[j] = reduce(vcat, x; init=eltype(Oφ)()); from[2:end, j] = cumsum(length.(x))
     end
     if L > 0 || _gaussian(es)            # angular weights, Gaussian integrals
-        tab = _element_table_direct(Oφ, es, basis, 1:M, ntasks, L, ctx; unnatural=un)
+        tab = _element_table_direct(Oφ, es, basis, 1:M, ntasks, L, ctx; unnatural=un, body=hd.body)
     else
         tab = _element_table(Oφ, es, basis, 1:M, ntasks); _compute_elements!(tab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
     end
-    S, sums = _contract(tab, T[w.c[i] for w in wfs, i in 1:M], from, ntasks); norm = [sqrt(S[n, n]) for n in 1:nv]
+    S, sums = _contract(tab, c, from, ntasks); norm = [sqrt(S[n, n]) for n in 1:nv]
     out = [fill(T(NaN), nv, nv) for _ in ops]
     for (k, o) in enumerate(table); out[o] .= sums[k] ./ (norm .* norm'); end
     S = [S[n, n] for n in 1:nv]
     setprecision(BigFloat, max(precision(BigFloat), T === BigFloat ? 0 : precision(T))) do          # the coefficients cancel: never fewer bits than the states
-        for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, basis, es, hd, π, logvar, S)); out[o][n, n] = x; end
+        for o in setdiff(eachindex(ops), table), (n, x) in enumerate(_coalescence_values(ops[o], wfs, products, es, hd, π, logvar, S)); out[o][n, n] = x; end
     end
     out, S
 end

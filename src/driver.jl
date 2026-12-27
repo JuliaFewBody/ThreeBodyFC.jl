@@ -117,13 +117,6 @@ function _component_basis!(chain, f, rule, hd, es, gen, ngen::Int, n::Int, symme
     space(s) = unique!(sort!([t[1:6] for t in chain[s]]))
     sort!(Key[(t..., k - 1) for k in eachindex(st) if st[k] >= 0 for t in space(st[k])]), gen, ngen
 end
-"Coefficients on the components W_k → keys and coefficients on 𝒴_a."
-function _to_products(basis::Vector{Key}, c::AbstractVector{T}, hd) where {T}
-    L = hd.L; W = [[T(numerator(x)) / T(denominator(x)) for x in Angular.body_coefficients(L, k, hd.body.w)] for k in 0:L]
-    d = Dict{Key,T}()
-    for (t, x) in zip(basis, c), a in 0:L; key = Key((t[1:6]..., a)); d[key] = get(d, key, zero(T)) + W[t[7]+1][a+1] * x; end
-    ks = sort!(collect(keys(d))); ks, T[d[k] for k in ks]
-end
 
 """
     run_fc(sys, es; stages, T, rule, engine, logvar, symmetry, solver, normalize, reference, io, ndigits, ...)

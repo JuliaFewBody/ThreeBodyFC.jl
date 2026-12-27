@@ -1275,6 +1275,14 @@ end
         @test m(few) < m(prod[2]) && few.E > prod[2].E
         # saved wave functions are in the products: the energy is their expectation value
         @test abs(expectation(sys, load_wavefunction(dir, 2), TotalEnergy(); T=Wide512) - few.E) < 1e-120
+        # the quantities are computed on the components W_k, and equal those on the products
+        if L == 2
+            ops = [TotalEnergy(), KineticEnergy(1), KineticEnergy(2), KineticEnergy(3), PotentialEnergy(), DistancePower(1, 0, 0), DistancePower(0, 0, -1), Delta(1, 3)]
+            wfs = [load_wavefunction(dir, 2)]; q(; kw...) = first.(ThreeBodyFC.Observables._matrix_elements(sys, wfs, ops; T=Wide512, kw...)[1]); x = q(); y = q(; components=false)
+            @test all(abs.(x .- y) .< 1e-120 .* abs.(y)) && abs(sum(x[2:5]) - x[1]) < 1e-120
+            ws = ThreeBodyFC.BodyFrame(sys, Wide512).w; ks, c = ThreeBodyFC._from_products(wfs[1].basis, reduce(hcat, [wfs[1].c])' |> Matrix, L, ws, 521)
+            @test length(ks) <= m(few) * (1 + (sym isa Exchange)) && length(ks) < length(wfs[1].basis)
+        end
         @test count_basis(sys, es; stages=2:2, component_stages=f, L=L, symmetry=sym, rule=kw.rule, io=devnull)[1].M == few.M
     end
     @test ThreeBodyFC.Angular.body_weight(3, 0, 0, (1 // 3, 2 // 3))[1][1] == (0, 0, 6) && length(ThreeBodyFC.Angular.body_weight(3, 0, 0, (1 // 3, 2 // 3))) == 1
