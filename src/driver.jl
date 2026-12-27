@@ -846,6 +846,7 @@ function run_fc(sys::ThreeBody; symmetry=nothing, sets::Symbol=:rule, io::IO=std
     r = run_fc(sys, d.es; symmetry=sym, io=io, merge((; auto_precision=true), kwargs)...)
     println(io, "next: more stages (stages=1:5)", d.rule === :simple ? ", optimize exponents (auto_exponents, optimize_exponents)" : "",
             _logvar_hint(sys, sym, get(kwargs, :logvar, LogVariable())))
+    d.rule === :v7 && sym isa Exchange && minimum(x -> parse(Float64, x), sys.masses) < maximum(x -> parse(Float64, x), sys.masses) / 207 && println(io, "hint: for a molecular ion like H₂⁺, sets with a Gaussian in r₁₂ converge much faster than the default sets (see `set_rule`)")
     r
 end
 

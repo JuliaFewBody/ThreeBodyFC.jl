@@ -1362,8 +1362,16 @@ end
     @test r1.Z == 1 && r1.inrange && length(r1.es.α) == 4 && r1.es.γ[2] == D(-r1.c / 8) && r1.es.α[2] == D(r1.c / 2)
     @test set_rule(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))).inrange
     D = ThreeBodyFC._dyadic
-    rl = set_rule(ThreeBody(("1", "1", "0.025"), coulomb(-1, -1, 1)))
-    @test rl.Z == 1 && rl.inrange && rl.family == :v7 && rl.es.α[1] == rl.c && all(rl.es.β[1:2] .== rl.c) && rl.es.γ[1] == 0 && rl.es.γ[3] == rl.c && isapprox(rl.es.γ[4], 2rl.c; atol=1e-5) && isapprox(rl.es.γ[2], rl.es.α[2]; atol=1e-5) && isapprox(rl.es.α[2], 0.59 * (40 / 18)^0.6 * rl.c; atol=1e-4)
+    rl = set_rule(ThreeBody(("1", "1", "0.001"), coulomb(-1, -1, 1)))
+    @test rl.Z == 1 && rl.inrange && rl.family == :v7 && rl.es.α[1] == rl.c && all(rl.es.β[1:2] .== rl.c) && rl.es.γ[1] == 0 && rl.es.γ[3] == rl.c && isapprox(rl.es.γ[4], 2rl.c; atol=1e-5) && isapprox(rl.es.γ[2], rl.es.α[2]; atol=1e-5) && isapprox(rl.es.α[2], rl.c; atol=1e-5)
+    for m in ("8", "60", "206.768262")                                               # v8
+        r8 = set_rule(ThreeBody((m, m, "1"), coulomb(1, 1, -1))); M = parse(Float64, m); c8 = M / (M + 1); q8 = sqrt(M * c8 / 2)
+        @test r8.inrange && r8.family == :v8 && isapprox(r8.es.α, c8 .* [0.65, 0.65, 1, 1]; atol=1e-5) && isapprox(r8.es.β, c8 .* [0.65, 0.65, 0.2, 0.2]; atol=1e-5)
+        @test isapprox(r8.es.γ .+ min.(r8.es.α, r8.es.β), q8 .* [0.5, 1.2, 0.5, 1.2]; atol=1e-4)
+    end
+    ra8, rb8 = set_rule(ThreeBody(("1", "1", "0.025"), coulomb(-1, -1, 1))), set_rule(ThreeBody(("40", "40", "1"), coulomb(-1, -1, 1)))
+    @test ra8.family == :v8 && isapprox(40 .* ra8.es.γ, rb8.es.γ; atol=1e-3)         # the rule scales with the masses
+    @test set_rule(ThreeBody(("4", "4", "1"), coulomb(1, 1, -1))).family == :v5 && set_rule(ThreeBody(("1836.15", "1836.15", "1"), coulomb(1, 1, -1))).family == :v7
     r5 = set_rule(ThreeBody(("1", "1", "0.3"), coulomb(-1, -1, 1)))                  # v5
     @test r5.inrange && r5.family == :v5 && r5.es.α[2] == D(√2 * r5.c) && r5.es.β[3] == D(r5.c / √2)
     r6 = set_rule(ThreeBody(("1", "1", "0.85"), coulomb(-1, -1, 1)))
@@ -1393,7 +1401,7 @@ end
     @test r20.family == :v7 && r20.inrange
     @test !set_rule(ThreeBody(("22.0", "440.0", "1.0"), coulomb(1, 1, -1))).inrange
     @test set_rule(ThreeBody(("27.58", "27.58", "1.0"), coulomb(1, 1, -1)); symmetry=NoSymmetry()).family == :v7
-    @test set_rule(ThreeBody(("27.58", "27.58", "1.0"), coulomb(1, 1, -1))).family == :v7
+    @test set_rule(ThreeBody(("27.58", "27.58", "1.0"), coulomb(1, 1, -1))).family == :v7 && set_rule(ThreeBody(("17.75", "17.75", "1.0"), coulomb(1, 1, -1))).family == :v8
 end
 
 @ts "auto_form (compare function forms at the same Meff)" begin

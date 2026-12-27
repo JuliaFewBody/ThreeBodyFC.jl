@@ -87,13 +87,17 @@ end
 Exponent sets without search, from empirical rules in units of the cusp exponent c (= Z·μ_in, the grid center), fitted to the
 sets chosen by `auto_exponents`; the criterion is an error ratio ≤ 10 at the same Meff. Exchange-symmetric pure Coulomb systems
 (masses (m₁, m₁, m₃), charges (−,−,+Z)); for Z = 1 the rule switches with m = m₃/m₁ (each band has `inrange`):
-- m ≤ 0.1 **v7**: x = max(0.58, min(1, 0.59 (1/(18m))^0.6)), (α,β,γ) = (c,c,0), (xc,c,xc), (c/√2,c/√2,c), (c/√2,c/√2,2c) (heavy pair + light particle).
-- 0.1 < m ≤ 0.5 **v5**: (c,c,0), (√2c,√2c,−c/(2√2)), (c,c/√2,−c/(4√2)), (√2c,√2c,−c/√2).
+- 1/207 ≤ m ≤ 0.2 except 1/32 < m < 1/22 **v8**: (α,β,γ) = (a c, b c, g q − min(a,b) c) for (a,b) = (0.65,0.65), (1,0.2) and g = 0.5, 1.2, with q = √(m₁c/2)
+  (all masses in the units of the input): γ grows with the momentum of the heavy pair. Below 600 functions v7 is better near m = 1/207.
+- m < 1/207, and 1/32 < m < 1/22 (better there than v8 up to 2000 functions, ttμ) **v7**: x = max(0.58, min(1, 0.59 (1/(18m))^0.6)), (α,β,γ) = (c,c,0), (xc,c,xc), (c/√2,c/√2,c), (c/√2,c/√2,2c) (heavy pair + light particle).
+  Slow for molecular ions (H₂⁺: error 2e-6 Eh with 4096 functions). There, replace the sets with g = 1.2 of v8 by Gaussians in r₁₂,
+  (a c, b c, −4η/c − min(a,b) c) with η = 0.16 q c, and use `FCRule(seeds=[(0,0,0,0,0)], jmax=0, dmin=-5)` (3e-17 with 3767 functions).
+- 0.2 < m ≤ 0.5 **v5**: (c,c,0), (√2c,√2c,−c/(2√2)), (c,c/√2,−c/(4√2)), (√2c,√2c,−c/√2).
 - 0.7 ≤ m ≤ 1.0 **v6** (near Ps⁻): (c,c,0), (c/2,c/2,−c/16), (c/2,c/(2√2),0), (c/2,c/2,−c/(16√2)).
 - m ≥ 1.5 **v2**: (c,c,0), (c/2,c/2,−c/8), (c/√2,c/4,0), (√2c,c/√2,−c/4).
 - 0.5 < m < 0.7 and 1.0 < m < 1.5 are outside every rule (the nearest band is returned with `inrange` false).
 Z ≥ 2 with m ≥ 3 (or m = ∞ with Z ≤ 3): **v3** (4 sets), and with `nsets=8` **v3'** (plus (2c,√2c,−c/2), (2√2c,√2c,−c/√2),
-(2√2c,c,−c/4), (c,c,−c/(16√2))). `family` is the chosen rule (:v2 :v3 :v3p :v5 :v6 :v7 :A_atomic).
+(2√2c,c,−c/4), (c,c,−c/(16√2))). `family` is the chosen rule (:v2 :v3 :v3p :v5 :v6 :v7 :v8 :A_atomic).
 NoSymmetry heavy pairs (+,+,−) (masses (ma, mb, m₃), ma ≤ mb, q = ma/m₃, r = mb/ma, μ_h = ma mb/(ma+mb)/m₃; pdμ, ptμ, dtμ type;
 pass `symmetry=NoSymmetry()` for equal masses) use `family=:v7`: with c₁, c₂ the grid centers of pairs 1, 2 and
 x = max(0.58, min(1, 0.59 (q/18)^0.6)), (α,β,γ) = (c₁,c₂,0), (x c₁, c₂, x c₁), (c₁/√2, c₂/√2, c₁), (c₁/√2, c₂/√2, 2c₁).
@@ -116,7 +120,11 @@ function set_rule(sys::ThreeBody; nsets::Int=4, symmetry=nothing)
     nsets == 8 && Z == 1 && throw(ArgumentError("set_rule: no 8-set rule for Z = 1 (nsets=4)"))
     D = _dyadic
     base = sym && 1 <= Z <= 4 && abs(Zr - Z) < 0.05 && _hydrogenic_pair(pp) !== nothing
-    if Z == 1 && m <= 0.1
+    if Z == 1 && 1 / 207 <= m <= 0.2 && !(1 / 32 < m < 1 / 22)
+        inr = true; fam = :v8                   # exponents of r₁₂ from the momentum of the heavy pair
+        q = sqrt(m1 * c / 2)
+        a = c .* [0.65, 0.65, 1.0, 1.0]; b = c .* [0.65, 0.65, 0.2, 0.2]; γ = q .* [0.5, 1.2, 0.5, 1.2] .- min.(a, b)
+    elseif Z == 1 && m <= 0.1
         inr = 1 / 2000 <= m; fam = :v7          # v7 form
         x = max(0.58, min(1.0, 0.59 * (1 / m / 18)^0.6))
         a = [c, x * c, c / √2, c / √2]; b = [c, c, c / √2, c / √2]; γ = [0.0, x * c, c, 2c]
@@ -235,7 +243,7 @@ end
 
 Exponent sets used by `run_fc(sys)`, the first that applies:
 1. `theory_sets` for two-electron atoms with Z ≥ 2 (:thK13; for the highest requested root, ground and excited states);
-2. `set_rule` for ground states with L = 0 inside its tested range (H⁻, Ps⁻, muonic molecules, …; :v2–:v7);
+2. `set_rule` for ground states with L = 0 inside its tested range (H⁻, Ps⁻, muonic molecules, …; :v2–:v8);
 3. `default_exponents`, two sets from the hydrogen-like decays (:simple), when no rule is known for the system.
 `inrange` tells whether the system lies in the range where the rule was tested (false for :simple).
 """
