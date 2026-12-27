@@ -206,7 +206,7 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
     offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
     index, keys = _number_elements(offs, es, basis, rows)
     # angular weights only for component pairs that occur in the keys (stage n uses ~n components at the ends)
-    W = Dict((a, c) => [(p, T(w)) for (p, w) in (L == 0 ? [((0, 0, 0), 1 // 1)] : body === nothing ? Angular.angular_weight(L, a, c; unnatural=unnatural) : Angular.body_weight(L, a, c, body.w))]
+    W = Dict((a, c) => [(p, T(w)) for (p, w) in (L == 0 ? [((0, 0, 0), 1 // 1)] : body === nothing ? Angular.angular_weight(L, a, c; unnatural=unnatural) : Angular.body_weight(L, a, c, body.w; unnatural=unnatural))]
              for (a, c) in unique((k[10], k[11]) for k in keys))
     vals = Vector{T}(undef, length(keys))
     gauss = [!iszero(reinterpret(Float64, k[9])) for k in keys]

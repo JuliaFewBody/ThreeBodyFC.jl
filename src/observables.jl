@@ -315,9 +315,9 @@ function _matrix_elements(sys::ThreeBody, wfs::AbstractVector, ops::AbstractVect
     es = ExponentSets(copy(wf.α), copy(wf.β), copy(wf.γ); η=copy(get(wf, :η, zeros(length(wf.α)))))
     products = _key7.(wf.basis); basis = products; nv = length(wfs); L = get(wf, :L, 0); un = get(wf, :unnatural, false); c = T[w.c[i] for w in wfs, i in eachindex(basis)]
     hd = HamiltonianData(sysi, logvar, T; L=L, unnatural=un)
-    if components && L > 0 && !un && eltype(wf.c) <: Union{WideFloat,BigFloat} && !any(m -> isinf(exact(Float64, m)), sysi.masses[1:2])
-        hb = HamiltonianData(sysi, logvar, T; L=L, body=true); bits = min(minimum(w -> minimum(precision, w.c), wfs), T === BigFloat ? precision(BigFloat) : precision(T))
-        b, x = _from_products(basis, c, L, hb.body.w, bits); length(b) < length(basis) && ((hd, basis, c) = (hb, b, x))      # runs with `component_stages`: far fewer functions
+    if components && L > un && eltype(wf.c) <: Union{WideFloat,BigFloat} && !any(m -> isinf(exact(Float64, m)), sysi.masses[1:2])
+        hb = HamiltonianData(sysi, logvar, T; L=L, unnatural=un, body=true); bits = min(minimum(w -> minimum(precision, w.c), wfs), T === BigFloat ? precision(BigFloat) : precision(T))
+        b, x = _from_products(basis, c, L - un, hb.body.w, bits); length(b) < length(basis) && ((hd, basis, c) = (hb, b, x))      # runs with `component_stages`: far fewer functions
     end
     close_exponent_sets!(hd, es, basis); M = length(basis)
     ctx = IntegralContext(T, engine === nothing ? KernelQuadrature(T) : engine, logvar)

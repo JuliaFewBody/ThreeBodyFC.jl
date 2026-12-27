@@ -97,10 +97,10 @@ function _stage_basis(rule, hd, es, gen, n, symmetry)
     b, b
 end
 
-_check_component_stages(L, unnatural, stage_offsets, seed_components) =
-    L < 1 || unnatural ? throw(ArgumentError("component_stages requires L ≥ 1 and natural parity")) :
+_check_component_stages(L, stage_offsets, seed_components) =
+    L < 1 ? throw(ArgumentError("component_stages requires L ≥ 1")) :
     stage_offsets !== nothing || seed_components !== nothing ? throw(ArgumentError("component_stages cannot be combined with stage_offsets or seed_components")) : nothing
-"Stages of the components W_0..W_L at stage n (−1: no functions)."
+"Stages of the components W_0..W_L (L: the largest component index) at stage n (−1: no functions)."
 function _component_stages(f, n::Int, L::Int)
     s = collect(Int, f(n)); length(s) <= L + 1 || (s = s[1:L+1])
     any(>=(0), s) || throw(ArgumentError("component_stages($n) = $s leaves no functions"))
@@ -109,7 +109,7 @@ end
 # The functions of W_k are those of stage s_k: the generated keys without their component (every component gets the same ones).
 # `chain[m]` keeps stage m, because later stages drop dependent keys.
 function _component_basis!(chain, f, rule, hd, es, gen, ngen::Int, n::Int, symmetry)
-    st = _component_stages(f, n, hd.L)
+    st = _component_stages(f, n, _maxcomp(hd))
     if !haskey(chain, 0); _, b = _stage_basis(rule, hd, es, gen, 0, symmetry); chain[0] = b; end
     while ngen < maximum(st)
         ngen += 1; gen, chain[ngen] = _stage_basis(rule, hd, es, gen, ngen, symmetry)
@@ -148,12 +148,13 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   `:H`, `:HS` (H, or H and S, in memory-mapped files in `spill_dir`, deleted on creation), `:HSL` (the Cholesky storage too, factored out of
   core within `ooc_budget_gb`; default 1/8 of a matrix, or what `max_mem_gb` leaves with `:auto`). `:H` and `:HS` are bit-identical to RAM, `:HSL` agrees up to rounding.
   The storage chosen is printed when it is not RAM. `spill_evict = true` also drops the pages from the page cache.
-- `component_stages` (default none; L ≥ 1, natural parity, the two heavy particles first): a function `n -> (s₀, s₁, …)`. The angular components become
+- `component_stages` (default none; L ≥ 1, the two heavy particles first): a function `n -> (s₀, s₁, …)`. The angular components become
   W_k = R^{L−k} ρ^k with R the vector between particles 1 and 2 and ρ that from their center of mass to particle 3 (`BodyFrame`),
   and W_k gets the functions of stage s_k (0: the seeds; none for a missing or negative s_k). For two heavy particles in the
   electronic ground state the components with k ≥ 1 enter only through 1/m, and `n -> (n, n - 1, min(2, n - 1))` gives nearly the energy
   of the full stage n from far fewer functions: at L = 4 about a third. The error of a component held at a fixed stage does not show in
   the decrease between stages; for H₂⁺ at L = 4 it is up to 1.4e-14 with stage 1 for k = 2 and below 4e-17 with stage 2. `n -> ntuple(_ -> n, L + 1)` spans the full space of stage n.
+  For unnatural parity W_k = (z₁u₂ − z₂u₁) R^{L−1−k} ρ^k, k = 0..L−1.
   All components are generated (`seed_components=0:L`). Saved wave functions are converted to the components u₁^a u₂^{L−a};
   `StageResult.basis` has k in the place of a.
 - `stage_offsets` (default none): set k uses the functions of stage n + stage_offsets[k] (non-negative integers, one per set), which
@@ -201,7 +202,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     isone(logvar.w2) || L == 0 || throw(ArgumentError("w₂ ≠ 1 requires L = 0"))
     check_exponents(es)
     body = component_stages !== nothing
-    body && _check_component_stages(L, unnatural, stage_offsets, seed_components)
+    body && _check_component_stages(L, stage_offsets, seed_components)
     hd = HamiltonianData(sys, logvar, T; L=L, unnatural=unnatural, body=body)
     xsym = _component_symmetry(symmetry, hd); Lc = _mirror(hd)
     bw = binary_warning(es; shifts=[m for (_, m, _) in hd.expo])
@@ -236,9 +237,9 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         describe(h, rule); describe(h, engine); describe(h, symmetry); describe(h, solver)
         ref === nothing || println(h, "reference=", join([r === nothing ? "—" : fmt(r, ndigits) for r in refs], ", "))
         nstates > 1 && println(h, "nstates=", nstates)
-        L > 0 && println(h, "L=", L, unnatural ? " (unnatural parity, components 𝒴_a = (z₁u₂ − z₂u₁) u₁^a u₂^{L−1−a}, a = 0..L−1)" :
+        L > 0 && println(h, "L=", L, unnatural ? (body ? " (unnatural parity)" : " (unnatural parity, components 𝒴_a = (z₁u₂ − z₂u₁) u₁^a u₂^{L−1−a}, a = 0..L−1)") :
                                        body ? " (natural parity)" : " (natural parity, components 𝒴_a = u₁^a u₂^{L−a}, a = 0..L)")
-        body && println(h, "component_stages: components W_k = R^{L-k} ρ^k; stages of k = 0.. per n: ", join(["$n => $(_component_stages(component_stages, n, L))" for n in stages], ", "))
+        body && println(h, "component_stages: components W_k = ", unnatural ? "(z₁u₂ − z₂u₁) R^{L−1−k} ρ^k" : "R^{L-k} ρ^k", "; stages of k = 0.. per n: ", join(["$n => $(_component_stages(component_stages, n, _maxcomp(hd)))" for n in stages], ", "))
         !body && L >= 2 && !unnatural && seed_components === nothing && _molecular(sys, es) &&
             println(h, "  hint: only the seed components a = ", join(_seed_comps(symmetry, L), ", "), " are used; for molecules with L ≥ 2 `seed_components=0:$L` usually converges much faster")
         th isa Thresholds && describe(h, th)
@@ -251,7 +252,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     outdir === nothing || _write_header(outdir, hdr)
 
     results = StageResult{T}[]
-    gen = seed_basis(rule, es, body ? (0:L) : seed_components === nothing ? _seed_comps(symmetry, _maxcomp(hd)) : seed_components)
+    gen = seed_basis(rule, es, body ? (0:_maxcomp(hd)) : seed_components === nothing ? _seed_comps(symmetry, _maxcomp(hd)) : seed_components)
     _vec(x) = x === nothing ? nothing : x isa AbstractVector ? collect(x) : [x]
     Eprevs = E0 === nothing ? nothing : T.(_vec(E0))       # previous energies per state (shift guides)
     dEprevs = _vec(dE0)                                    # previous decreases per state
@@ -690,8 +691,8 @@ function count_basis(sys::ThreeBody, es0::ExponentSets; stages=1:5, T::Type=Wide
     es = copy(es0)
     hd = _generation_hamiltonian(sys, logvar, HamiltonianData(sys, logvar, T; L=L, unnatural=unnatural), T)
     bytes = T === BigFloat ? 16 + 8 * cld(precision(BigFloat), 64) + 40 : sizeof(T)
-    body = component_stages !== nothing; body && _check_component_stages(L, unnatural, nothing, nothing)
-    gen = seed_basis(rule, es, body ? (0:L) : _seed_comps(symmetry, _maxcomp(hd))); chain = Dict{Int,Vector{Key}}(); ngen = 0
+    body = component_stages !== nothing; body && _check_component_stages(L, nothing, nothing)
+    gen = seed_basis(rule, es, body ? (0:_maxcomp(hd)) : _seed_comps(symmetry, _maxcomp(hd))); chain = Dict{Int,Vector{Key}}(); ngen = 0
     out = NamedTuple[]
     for n in _stage_range(stages)
         body ? ((basis, gen, ngen) = _component_basis!(chain, component_stages, rule, hd, es, gen, ngen, n, symmetry)) : ((gen, basis) = _stage_basis(rule, hd, es, gen, n, symmetry))

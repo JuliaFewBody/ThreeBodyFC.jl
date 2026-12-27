@@ -1260,6 +1260,24 @@ end
     @test_throws ArgumentError run_fc(sys, es; stages=1:1, stage_offsets=[1], kw...)
 end
 
+@ts "component_stages for unnatural parity (W_k = (z₁u₂ − z₂u₁) R^{L−1−k} ρ^k)" begin
+    es = binary_exponents(ExponentSets([0.7, 0.9], [0.7, 0.5], [-1.0, 0.25]; η=[0.5, 0.0]))
+    m(x) = x.Msolved - x.nexact
+    for (ms, L) in ((("5", "9", "1"), 2), (("5", "9", "1"), 3), (("7", "7", "1"), 2), (("7", "7", "1"), 3))
+        sys = ThreeBody(ms, coulomb(1, 1, -1)); sym = ms[1] == ms[2] ? Exchange(iseven(L) ? 1 : -1) : NoSymmetry(); dir = mktempdir()
+        kw = (; L=L, unnatural=true, symmetry=sym, T=Wide512, rule=FCRule(seeds=[(0, 0, 0, 0, 0)], jmax=0), io=devnull, threshold=nothing)
+        prod = run_fc(sys, es; stages=1:2, seed_components=0:L-1, nstates=2, kw...)
+        full = run_fc(sys, es; stages=1:2, component_stages=n -> ntuple(_ -> n, L), nstates=2, kw...)
+        @test m.(full) == m.(prod) && all(abs(full[i].states[k].E - prod[i].states[k].E) < 1e-130 for i in 1:2, k in 1:2)
+        few = run_fc(sys, es; stages=2:2, component_stages=n -> (n, n - 1), outdir=dir, checkpoint=false, kw...)[end]
+        @test m(few) < m(prod[2]) && few.E > prod[2].E
+        ops = [TotalEnergy(), KineticEnergy(1), KineticEnergy(2), KineticEnergy(3), PotentialEnergy(), DistancePower(0, 0, -1)]
+        wfs = [load_wavefunction(dir, 2)]; q(; kw...) = first.(ThreeBodyFC.Observables._matrix_elements(sys, wfs, ops; T=Wide512, kw...)[1]); x = q(); y = q(; components=false)
+        @test all(abs.(x .- y) .< 1e-120 .* abs.(y)) && abs(sum(x[2:5]) - x[1]) < 1e-120 && abs(x[1] - few.E) < 1e-120
+        @test count_basis(sys, es; stages=2:2, component_stages=n -> (n, n - 1), L=L, unnatural=true, symmetry=sym, rule=kw.rule, io=devnull)[1].M == few.M
+    end
+end
+
 @ts "component_stages (a stage per component W_k)" begin
     es = binary_exponents(ExponentSets([0.7, 0.9], [0.7, 0.5], [-1.0, 0.25]; η=[0.5, 0.0]))
     m(x) = x.Msolved - x.nexact

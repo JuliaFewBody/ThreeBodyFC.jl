@@ -15,6 +15,7 @@ const Poly6{T} = Dict{Mono6,T}
 Components W_k = R^{L−k} ρ^k (k = 0..L) in place of 𝒴_a = u₁^a u₂^{L−a}: R = u₁ − u₂, and ρ = −(w₁u₁ + w₂u₂), wᵢ = mᵢ/(m₁+m₂), the third
 particle from the center of mass of the first two. The two sets span the same space; W_k and W_{k±1} are coupled only through 1/mᵢ, so
 for two heavy particles the functions with larger k matter less (`component_stages` of `run_fc`).
+Unnatural parity: W_k = v R^{L−1−k} ρ^k (k = 0..L−1) with v = z₁u₂ − z₂u₁, which is −(R × ρ) in the same components.
 """
 struct BodyFrame{T}
     w::NTuple{2,Rational{BigInt}}       # w₁, w₂
@@ -38,14 +39,14 @@ function _one_particle(b::BodyFrame{T}, i::Int, invm3::T) where {T}
 end
 "Coefficients on the components W_k → keys and coefficients on 𝒴_a."
 function _to_products(basis::Vector{Key}, c::AbstractVector{T}, hd) where {T}
-    L = hd.L; W = [[T(numerator(x)) / T(denominator(x)) for x in Angular.body_coefficients(L, k, hd.body.w)] for k in 0:L]
+    L = _maxcomp(hd); W = [[T(numerator(x)) / T(denominator(x)) for x in Angular.body_coefficients(L, k, hd.body.w)] for k in 0:L]
     d = Dict{Key,T}()
     for (t, x) in zip(basis, c), a in 0:L; key = Key((t[1:6]..., a)); d[key] = get(d, key, zero(T)) + W[t[7]+1][a+1] * x; end
     ks = sort!(collect(keys(d))); ks, T[d[k] for k in ks]
 end
 """
 The inverse of `_to_products` for several functions with the same keys: keys on W_k and coefficients c[function, key]. Coefficients that are 0
-for every function up to the rounding of `bits` bits are left out.
+for every function up to the rounding of `bits` bits are left out. `L` is the largest component index.
 """
 function _from_products(basis::Vector{Key}, cs::Matrix{T}, L::Int, w, bits::Int) where {T}
     B = [x for k in 0:L for x in Angular.body_coefficients(L, k, w)]; q(x) = T(numerator(x)) / T(denominator(x))
@@ -100,7 +101,7 @@ HamiltonianData{T}(i1, i2, i3, pw, ex, βσ, split, L, unnatural) where {T} = Ha
 _maxcomp(hd) = hd.L - hd.unnatural
 # Exchange of the components, as (mirror component, sign): 𝒴_a → 𝒴_{L−a}; W_k → (−1)^{L−k} W_k (u₁ ↔ u₂ for m₁ = m₂).
 struct BodyMirror; L::Int; end
-_mirror(hd) = hd.body === nothing ? _maxcomp(hd) : BodyMirror(hd.L)
+_mirror(hd) = hd.body === nothing ? _maxcomp(hd) : BodyMirror(_maxcomp(hd))
 _mirror_comp(L::Int, a) = (L - a, 1)
 _mirror_comp(b::BodyMirror, k) = (k, iseven(b.L - k) ? 1 : -1)
 # Sign of the components under exchange (−1 for unnatural parity, where v = z₁u₂ − z₂u₁ changes sign).
@@ -109,7 +110,6 @@ _xfactor(hd) = hd.unnatural ? -1 : 1
 function HamiltonianData(sys::ThreeBody, lv::LogVariable, ::Type{T}; L::Int=0, unnatural::Bool=false, body::Bool=false) where {T}
     L >= 0 || throw(ArgumentError("L ≥ 0 required (L=$L)"))
     unnatural && L < 1 && throw(ArgumentError("unnatural parity requires L ≥ 1"))
-    body && unnatural && throw(ArgumentError("the components W_k are for natural parity"))
     i1, i2, i3 = inverse_masses(sys, T)
     pw = Tuple{NTuple{3,Int},T}[]; ex = Tuple{NTuple{3,Int},NTuple{3,Float64},T}[]
     for t in sys.terms
@@ -269,6 +269,7 @@ The same-component part is added to `out`; the neighbor expansions are returned.
 Components W_k (`hd.body`): with p₁ = f₁/r₁, p₂ = f₂/r₂, p₁₂ = f₁₂/r₁₂ and 1/g = 1/(m₁+m₂) + 1/m₃,
   same component: −(L−k) [w₂p₁/m₁ + w₁p₂/m₂ + (1/m₁ + 1/m₂) p₁₂] − k (p₁ + p₂)/g
   W_{k+1}: (L−k) (p₁/m₁ − p₂/m₂),   W_{k−1}: k (w₂p₁ − w₁p₂)/g
+Unnatural parity (W_k = v R^{L−1−k} ρ^k): the degrees in R and ρ are L − k and k + 1 (same component), the neighbor coefficients L − 1 − k and k.
 For one particle alone (`_one_particle`; w₁, w₂ are not of its masses) 1/g is wᵢ/mᵢ + 1/m₃ in the terms with pᵢ, and W_{k−1} has also k (w₁/m₁ − w₂/m₂) p₁₂.
 """
 function _angular_terms!(out::Dict{K,T}, f::Dict{K,T}, hd::HamiltonianData{T}, α::T, β::T, γ::T, a::Int, η::T=zero(T)) where {K,T}
@@ -277,7 +278,7 @@ function _angular_terms!(out::Dict{K,T}, f::Dict{K,T}, hd::HamiltonianData{T}, �
     nb = Tuple{Int,Dict{K,T}}[]
     if hd.body !== nothing
         (; wT, invm, invg, d12) = hd.body
-        _addall!(out, f1r, -(b * wT[2] * invm[1] + a * invg[1])); _addall!(out, f2r, -(b * wT[1] * invm[2] + a * invg[2])); _addall!(out, f12r, -b * (invm[1] + invm[2]))
+        _addall!(out, f1r, -(d2 * wT[2] * invm[1] + d1 * invg[1])); _addall!(out, f2r, -(d2 * wT[1] * invm[2] + d1 * invg[2])); _addall!(out, f12r, -d2 * (invm[1] + invm[2]))
         a >= 1 && (w = empty(f); _addall!(w, f1r, a * wT[2] * invg[1]); _addall!(w, f2r, -a * wT[1] * invg[2]);
                     iszero(d12) || _addall!(w, f12r, a * d12); push!(nb, (a - 1, w)))
         b >= 1 && (w = empty(f); _addall!(w, f1r, b * invm[1]); _addall!(w, f2r, -b * invm[2]); push!(nb, (a + 1, w)))

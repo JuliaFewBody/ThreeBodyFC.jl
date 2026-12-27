@@ -275,14 +275,27 @@ function body_coefficients(L::Int, k::Int, w)
 end
 
 """
-    body_weight(L, k, l, w) -> Vector{((p, q, s), w)}
+    body_weight(L, k, l, w; unnatural=false) -> Vector{((p, q, s), w)}
 
 The weight of the components W_k, W_l (`BodyFrame`) as a polynomial in r₁, r₂, r₁₂; W_00 is one power of r₁₂.
+W_k = R^{L−k} ρ^k is 𝒴_k with r₁ → ρ = −w₁r₁ − w₂r₂ and r₂ → R = r₁ − r₂, so the weight is `angular_weight(L, k, l)` with these
+vectors substituted (v changes only its sign); the other components 𝒴_a are not needed.
 """
-function body_weight(L::Int, k::Int, l::Int, w)
-    out = Dict{NTuple{3,Int},Rational{BigInt}}(); ck, cl = body_coefficients(L, k, w), body_coefficients(L, l, w)
-    for a in 0:L, c in 0:L, (p, x) in angular_weight(L, a, c); out[p] = get(out, p, big(0) // 1) + ck[a+1] * cl[c+1] * x; end
-    sort!([(p, x) for (p, x) in out if !iszero(x)])
+function body_weight(L::Int, k::Int, l::Int, w; unnatural::Bool=false)
+    D = Dict{NTuple{3,Int},Rational{BigInt}}
+    square(a, b) = filter(e -> !iszero(e.second), D((2, 0, 0) => a * (a + b), (0, 2, 0) => b * (a + b), (0, 0, 2) => -a * b))   # |a r₁ + b r₂|²
+    function times(x, y)
+        z = D()
+        for (p, u) in x, (q, v) in y; z[p.+q] = get(z, p .+ q, big(0) // 1) + u * v; end
+        filter!(e -> !iszero(e.second), z)
+    end
+    powers(b, n) = accumulate((x, _) -> times(x, b), 1:n; init=D((0, 0, 0) => big(1) // 1))
+    power(ps, n) = n == 0 ? D((0, 0, 0) => big(1) // 1) : ps[n]
+    w1, w2 = big.(w); W = angular_weight(L, k, l; unnatural=unnatural)
+    ρ2, R2, d2 = (powers(b, maximum(t[1][i] for t in W) ÷ 2) for (i, b) in enumerate((square(-w1, -w2), square(big(1) // 1, big(-1) // 1), square(-w1 - 1, 1 - w2))))
+    out = D()
+    for ((p, q, s), x) in W, (e, v) in times(times(power(ρ2, p ÷ 2), power(d2, s ÷ 2)), power(R2, q ÷ 2)); out[e] = get(out, e, big(0) // 1) + x * v; end
+    sort!([(e, x) for (e, x) in out if !iszero(x)])
 end
 
 const _LEG = Dict{NTuple{4,Int},Vector{Tuple{Int,Vector{Tuple{Int,Int,Rational{BigInt}}}}}}()
