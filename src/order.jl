@@ -37,27 +37,6 @@ function permute(es::ExponentSets, π::NTuple{3,Int})
 end
 _inverse(π::NTuple{3,Int}) = Tuple(invperm(collect(π)))
 
-# Decimal, fraction or "Inf" strings as rationals (so "1" and "1.0" are the same mass); nothing for Inf
-function _rat(s::AbstractString)
-    s = strip(s)
-    s == "Inf" && return nothing
-    occursin('/', s) && return (x = split(s, '/'); _rat(x[1]) // _rat(x[2]))
-    m = match(r"^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$", s)
-    m === nothing && throw(ArgumentError("not a number: $s"))
-    frac = something(m[3], "")
-    v = parse(BigInt, string(m[2], frac, isempty(m[2]) && isempty(frac) ? "0" : "")) // big(10)^length(frac)
-    m[4] === nothing || (e = parse(Int, m[4]); v *= e >= 0 ? big(10)^e : 1 // big(10)^(-e))
-    m[1] == "-" ? -v : v
-end
-
-"Whether H is invariant under 1 ↔ 2 (masses and terms compared by value, not by spelling)."
-function _exchange_invariant(sys::ThreeBody)
-    _rat(sys.masses[1]) == _rat(sys.masses[2]) || return false
-    key(t, sw) = (t isa ExpTerm, _rat(t.c), sw ? (t.pow[2], t.pow[1], t.pow[3]) : t.pow,
-                  t isa ExpTerm ? (sw ? (t.mu[2], t.mu[1], t.mu[3]) : t.mu) : (0.0, 0.0, 0.0))
-    sort(map(t -> key(t, false), sys.terms)) == sort(map(t -> key(t, true), sys.terms))
-end
-
 """
     exchange_order(sys) -> π or nothing
 

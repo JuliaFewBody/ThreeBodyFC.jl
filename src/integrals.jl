@@ -24,7 +24,7 @@ using WideFloats: Wide256, WideFloat, WideVec, WideVector, carryfixed, fromfixed
 using HighPrecisionLinearAlgebra: mpfr_mul!, mpfr_add!, mpfr_sub!, mpfr_div!, mpfr_mul_si!, mpfr_set!
 
 export KernelEngine, KernelQuadrature, kernels, IntegralContext, ElementCache, element!, element_split!, elements_upto!,
-       prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_range, GaussTable3, gauss_table3
+       prefetch_kernels!, describe, GaussTable, gauss_table, element_gauss, gauss_weights, gauss_range, GaussTable3, gauss_table3
 
 "Bits of the working type."
 _workbits(::Type{T}) where {T} = T === BigFloat ? precision(BigFloat) : T <: WideFloat ? precision(T) : round(Int, -log2(Float64(eps(T))))
@@ -934,6 +934,12 @@ function _expand_perimetric(ctx::IntegralContext{T}, A::Int, B::Int, C::Int) whe
     out
 end
 
+"The element stored under `key` in the task's cache or in the memory shared by all tasks; `nothing` if it has to be computed."
+function _known(ec::ElementCache, ctx::IntegralContext, key)
+    v = get(ec.elem, key, nothing); v === nothing || return v
+    length(ec.elem) > ec.cap && empty!(ec.elem)
+    v = _store_get(ctx.elems, key); v === nothing ? nothing : (ec.elem[key] = v)
+end
 
 """
     element!(ec, ctx, A,B,C,D,J, a,b,c) -> T
@@ -944,11 +950,7 @@ function element!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, 
                   a::Float64, b::Float64, c::Float64) where {T}
     ctx.split && return element_split!(ec, ctx, A, B, C, D, 0, J, a, b, c)
     key = (A, B, C, D, J, _bits(a), _bits(b), _bits(c))
-    v = get(ec.elem, key, nothing)
-    v === nothing || return v
-    length(ec.elem) > ec.cap && empty!(ec.elem)
-    v = _store_get(ctx.elems, key)
-    v === nothing || return (ec.elem[key] = v)
+    v = _known(ec, ctx, key); v === nothing || return v
     v = _scale_sigma(ctx, D, J, _element_tilde(ec, ctx, A, B, C, D, J, a, b, c))[J+1]
     ec.elem[key] = _store_put!(ctx.elems, key, v)
 end
@@ -1165,11 +1167,7 @@ Split element integral (powers include the volume element). a ≠ b needs a two-
 function element_split!(ec::ElementCache{T}, ctx::IntegralContext{T}, A::Int, B::Int, C::Int, D::Int,
                         R::Int, J::Int, a::Float64, b::Float64, c::Float64) where {T}
     key = (A, B, C, D, J + 4R, _bits(a), _bits(b), _bits(c))
-    v = get(ec.elem, key, nothing)
-    v === nothing || return v
-    length(ec.elem) > ec.cap && empty!(ec.elem)
-    v = _store_get(ctx.elems, key)
-    v === nothing || return (ec.elem[key] = v)
+    v = _known(ec, ctx, key); v === nothing || return v
     (A >= 0 && B >= 0 && C >= 0) || throw(ArgumentError("negative powers ($A,$B,$C)"))
     (0 <= J <= 2 && 0 <= R <= 2) || throw(ArgumentError("(J,R)=($J,$R)"))
     (a > 0 && b > 0 && a + c > 0 && b + c > 0) || throw(ArgumentError("divergent exponents (a,b,c)=($a,$b,$c)"))

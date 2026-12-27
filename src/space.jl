@@ -79,7 +79,6 @@ struct LogVariable
         new(Float64(b), split, Float64(w2))
     end
 end
-lambda(lv::LogVariable) = 1.0 + lv.βσ
 Integrals.IntegralContext(::Type{T}, engine::KernelEngine, lv::LogVariable; kwargs...) where {T} =
     IntegralContext(T, engine; βσ=lv.βσ, split=lv.split, w2=lv.w2, kwargs...)
 describe(io::IO, lv::LogVariable) =

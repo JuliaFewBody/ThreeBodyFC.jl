@@ -407,7 +407,7 @@ end
     end
 end
 
-@ts "excited states (nstates, lifted inverse iteration)" begin
+@ts "excited states (nstates)" begin
     sys = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
     es = ExponentSets([2.0, 2.0, 2.0, 1.0, 0.5], [2.0, 1.0, 0.5, 2.0, 2.0], zeros(5))
     r = run_fc(sys, es; stages=1:4, symmetry=Exchange(+1), nstates=2, io=devnull)
@@ -491,6 +491,39 @@ end
     end
 end
 
+# Direct reference for the two functions tested: lowers the six-variable polynomials 2L times (slow for large L)
+module AngularReference
+using ThreeBodyFC.Angular: P, upow, vpoly, mul, lminus, deriv, plus!, scale, conjp, _frame_reduce
+multiplet(L, a, p) = (T = [p == 0 ? upow(a, L - a) : mul(vpoly(), upow(a, L - 1 - a))]; for _ in 1:2L; push!(T, lminus(T[end])); end; T)
+norm2(L, M) = prod(big(L + Mp) * (L - Mp + 1) for Mp in M+1:L; init=big(1))      # squared normalization of the lowering operator
+function weight(L, a, c, p)
+    Ta, Tc = multiplet(L, a, p), multiplet(L, c, p); W = P()
+    for (k, M) in enumerate(L:-1:-L); plus!(W, scale(mul(conjp(Ta[k]), Tc[k]), 1 // norm2(L, M))); end
+    _frame_reduce(W)
+end
+function component_fields(L, a, p)
+    frame(q) = sort!([((m[3], m[4], m[6]), c) for (m, c) in q if m[1] == 0 && m[2] == 0 && m[5] == 0])
+    map(zip(multiplet(L, a, p), L:-1:-L)) do (t, M)
+        g = [deriv(t, i) for i in 1:6]
+        lap(i, j) = plus!(plus!(deriv(g[i], j), deriv(g[i+1], j + 1)), deriv(g[i+2], j + 2))
+        (1 // norm2(L, M), [frame(q) for q in (t, g..., lap(1, 1), lap(4, 4), lap(1, 4))])
+    end
+end
+end
+
+@ts "angular weights and fields equal the direct lowering of the six-variable polynomials" begin
+    A = ThreeBodyFC.Angular; R = AngularReference
+    for L in 1:3, p in 0:1, a in 0:L-p
+        @test A.component_fields(L, a; unnatural=p == 1) == R.component_fields(L, a, p)
+        for c in 0:L-p; @test A.weight(L, a, c, p) == R.weight(L, a, c, p); end
+    end
+end
+
+@ts "decimal and fractional charges" begin
+    @test [t.c for t in coulomb("1.5", "-1/2", 2)] == ["3", "-1", "-3/4"]
+    @test run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, "2.0")); stages=1:1, io=devnull)[1].E == run_fc(ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); stages=1:1, io=devnull)[1].E
+end
+
 @ts "run_fc for L ≥ 1 (He 2³P, 2¹P, infinite nuclear mass)" begin
     setprecision(BigFloat, 256) do
         he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2))
@@ -536,6 +569,26 @@ end
         direct = sum(BigFloat(wf.c[i]) * (t[2] == 0 ? r^t[1] * r^t[3] * r^t[4] * log(r)^t[5] * exp(-(BigFloat(e2.α[t[6]]) + BigFloat(e2.γ[t[6]])) * r) : big(0))
                      for (i, t) in enumerate(basis))
         @test abs(g / direct - 1) < 1e-60
+    end
+end
+
+@ts "excited states from a few factorizations (solve_above)" begin
+    # known eigenvalues, two close pairs among the lowest; S ≠ 1
+    setprecision(BigFloat, 256) do
+        for (T, oz, tol) in ((WideFloat{4}, 32, 1e-44), (BigFloat, 10^6, 1e-65))
+            M = 90; e = T.([-3.0; -2.0; -2.0 + 1e-9; -1.0; -1.0 + 1e-6; -0.5; range(0.1, 40; length=M - 6)])
+            A = T[(i == j ? 3 : 0) + cos(T(i * j)) / 2 for i in 1:M, j in 1:M]; C = inv(A)      # columns of C: the eigenvectors, S = AᵀA
+            S = A' * A; S = (S + S') / 2; H = A' * ThreeBodyFC.Diagonal(e) * A; H = (H + H') / 2
+            s = CholeskyInverseIteration(ozaki_min=oz); g = ThreeBodyFC.solve(s, H, S)
+            sols = ThreeBodyFC.solve_above(s, H, S, g, 8)
+            @test length(sols) == 8 && all(x -> x.converged, sols) && maximum(abs(sols[k].E - e[k]) for k in 1:8) < tol
+            @test all(k -> maximum(abs, (c = C[:, k]; v = sols[k].c; v - c * (c' * (S * v)))) < 1e-25, 1:8)
+            # a start vector without the second state: the last factorization shows that it is missing, and it is found from another vector
+            sols = ThreeBodyFC.solve_above(s, H, S, g, 3; start=C[:, 3] + C[:, 4])
+            @test [x.E for x in sols] ≈ e[1:3] rtol = tol
+            sols = ThreeBodyFC.solve_above(s, H, S, g, M + 5)          # more states than functions: all M
+            @test length(sols) == M && maximum(abs(sols[k].E - e[k]) for k in 1:M) < 100tol
+        end
     end
 end
 
@@ -747,7 +800,7 @@ include("test_order.jl")
         ec = ThreeBodyFC.ElementCache{BigFloat}()
         tab = ThreeBodyFC.gauss_table(BigFloat, 1.5, 0.75, 0.0, (0, 9), (-4, 8))
         for (A, B, C, D) in [(0, 0, 0, 0), (2, 1, 0, 0), (1, 1, 3, -2), (3, 0, 1, -3), (0, 4, 2, 1)]
-            v = ThreeBodyFC.element_gauss(tab, ctx.binom, A, B, C, D)
+            v = ThreeBodyFC.element_gauss(tab, ThreeBodyFC.gauss_weights(BigFloat, 4, 4, true), A, B, C, D)
             @test abs(v / ThreeBodyFC.element!(ec, ctx, A, B, C, D, 0, 1.5, 1.5, 0.75) - 1) < 1e-70
         end
         sys = ThreeBody(("1836.152701", "1836.152701", "1"), coulomb(1, 1, -1))
@@ -1379,16 +1432,17 @@ end
     I = ThreeBodyFC.Integrals
     setprecision(BigFloat, 256) do
         ctx = I.IntegralContext(BigFloat, KernelQuadrature(BigFloat), LogVariable()); ec = ThreeBodyFC.ElementCache{BigFloat}()
+        w = I.gauss_weights(BigFloat, 4, 4, false)
         ABCD = [(0, 0, 0, 0), (2, 1, 0, 0), (1, 1, 3, -2), (3, 0, 1, -3), (0, 4, 2, 1)]
         for (a, b, c) in ((1.5, 0.5, 0.75), (0.25, 1.75, -0.125))          # without the Gaussian: the kernel route
             tab = I.gauss_table3(BigFloat, a, b, c, 0.0, (0, 4), 5, (-3, 6))
-            @test all(abs(I.element_gauss(tab, ctx.binom, k...) / element!(ec, ctx, k..., 0, a, b, c) - 1) < 1e-70 for k in ABCD)
+            @test all(abs(I.element_gauss(tab, w, k...) / element!(ec, ctx, k..., 0, a, b, c) - 1) < 1e-70 for k in ABCD)
         end
         # with the Gaussian: three-dimensional Gauss–Legendre sums in Float64
         tab = I.gauss_table3(BigFloat, 1.4, 0.3, -8.0, 2.0, (0, 4), 5, (-3, 6)); bat = I.gauss_table3(BigFloat, 0.3, 1.4, -8.0, 2.0, (0, 4), 5, (-3, 6))
         for (k, v) in ((0, 0, 0, 0) => 1.90732983208680e3, (2, 1, 0, 0) => 8.93419961374170e3, (0, 4, 2, 1) => 1.96873224252006e6)
-            @test abs(I.element_gauss(tab, ctx.binom, k...) / v - 1) < 1e-12
-            @test abs(I.element_gauss(tab, ctx.binom, k...) / I.element_gauss(bat, ctx.binom, k[2], k[1], k[3], k[4]) - 1) < 1e-70
+            @test abs(I.element_gauss(tab, w, k...) / v - 1) < 1e-12
+            @test abs(I.element_gauss(tab, w, k...) / I.element_gauss(bat, w, k[2], k[1], k[3], k[4]) - 1) < 1e-70
         end
     end
     # H₂⁺ with a valley and two one-sided sets: number type, bound and gain over the valley alone

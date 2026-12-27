@@ -911,16 +911,6 @@ function _expansions_at!(w, pt, r1::T, r2::T, r12::T) where {T}
 end
 isinf_mass(m) = m == "Inf" || m == "inf" || (m isa Real && isinf(m))
 
-function _expansions_at(pt, r1::T, r2::T, r12::T) where {T}
-    lo, hi = pt.lo, pt.hi
-    ss = r1 + r2; σ = ss + pt.βσ * r12
-    P1 = _powtab(r1, lo[1], hi[1]); P2 = _powtab(r2, lo[2], hi[2]); P12 = _powtab(r12, lo[3], hi[3])
-    PSd = _powtab(pt.split ? ss : σ, lo[4], hi[4]); PR = _powtab(inv(σ), lo[5], hi[5])
-    ek = [exp(-(pt.α[k] * r1 + pt.β[k] * r2 + (pt.γ[k] + pt.η[k] * r12) * r12)) for k in eachindex(pt.α)]
-    lσ = log(σ)
-    ntuple(i -> _eval_terms(pt, pt.ts[i], P1, P2, P12, PSd, PR, lσ, ek), 7)
-end
-
 _mantissa_bits(::Type{Float64}) = 53
 _mantissa_bits(::Type{MultiFloat{Float64,K}}) where {K} = 53K
 _mantissa_bits(::Type{BigFloat}) = precision(BigFloat)

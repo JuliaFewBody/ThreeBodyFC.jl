@@ -113,25 +113,20 @@ ElementTable{T}(index::I, args...) where {T,I} = ElementTable{T,I}(index, args..
 _element_list(::Type{T}, keys::Vector{NTuple{8,Int}}) where {T} =
     ElementTable{T}(nothing, keys, Vector{T}(undef, length(keys)), Int32[], Vector{Tuple{Int32,T}}[])
 
-# A key is a power part (the first five) and an exponent part (the last three). Both are numbered for all sums of a row and a shift.
+# An element is a power part (A, B, C, D, J + 4R) and an exponent part: the sums (α, β, γ, η) of the exponents and the angular components
+# (a, c) of the row and the shift. Both parts are numbered for all pairs of a row and a shift.
 struct _PlaceIndex
-    rp::Vector{Int32}; rk::Vector{Int32}      # row → its power part, its exponent set
-    up::Vector{Int32}; uk::Vector{Int32}      # shift → its power part, its exponent set
+    rp::Vector{Int32}; rk::Vector{Int32}      # row → its power part, its (exponent set, component)
+    up::Vector{Int32}; uk::Vector{Int32}      # shift → its power part, its (exponent set, component)
     power::Matrix{Int32}                      # power parts of shift and row → number of the sum
-    exps::Matrix{Int32}                       # exponent sets of row and shift → number of the sum
-    place::Matrix{Int32}                      # numbers of both sums → element
+    exps::Matrix{Int32}                       # sets of row and shift → number of the exponent part
+    place::Matrix{Int32}                      # numbers of both parts → element
 end
 Base.@propagate_inbounds _index(x::_PlaceIndex, u, r) = x.place[x.power[x.up[u], x.rp[r]], x.exps[x.rk[r], x.uk[u]]]
-Base.@propagate_inbounds _index(x::Matrix{Int32}, u, r) = x[u, r]
 _nrows(x::_PlaceIndex) = length(x.rp); _nshifts(x::_PlaceIndex) = length(x.up)
-_nrows(x::Matrix) = size(x, 2); _nshifts(x::Matrix) = size(x, 1)
 
 _offset(m::Mono, kk, aa) = (m[1], m[2], m[3], m[4], 0, m[5], kk, aa)
 _offset(m::Mono6, kk, aa) = (m[1], m[2], m[3], m[4], m[5], m[6], kk, aa)
-
-# Use every 16th lock: SpinLocks are allocated 16 B apart, four per cache line, and contended lines bounce between threads.
-# All are kept alive while every 16th is used (freeing the others would let other small objects into the gaps).
-_spaced_locks(n::Int) = [Threads.SpinLock() for _ in 1:16n]
 
 "Distinct shifts of the columns, sorted by exponent set, with the numbers of the S shifts and the H terms."
 function _shifts(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, basis::Vector{Key}, ntasks::Int) where {K,T}
@@ -152,13 +147,14 @@ end
 "(number of each, list by number) of the distinct values, in order."
 _numbered(xs) = (l = sort!(unique(xs)); d = Dict(x => Int32(i) for (i, x) in enumerate(l)); (Int32[d[x] for x in xs], l))
 
-function _element_table(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int) where {K,T}
-    offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
+"Elements with their keys (A, B, C, D, J + 4R, α, β, γ, η, a, c) (exponents as Float64 bits); the angular weights are not applied to the powers."
+function _number_elements(offs, es::ExponentSets, basis::Vector{Key}, rows)
     rp, rps = _numbered([(b[1], b[2], b[3], b[4], b[5]) for b in (basis[r] for r in rows)])
     up, ups = _numbered([(o[1] + 1, o[2] + 1, o[3] + 1, o[4], o[6] + 4o[5]) for o in offs])
-    rk, uk = [Int32(basis[r][6]) for r in rows], [Int32(o[7]) for o in offs]
-    α, β, γ = es.α, es.β, es.γ; nk = length(α)
-    pairs, exps = _numbered(vec([map(v -> reinterpret(Int, v[k] + v[l]), (α, β, γ)) for k in 1:nk, l in 1:nk])); eid = reshape(pairs, nk, nk)
+    rk, rs = _numbered([(b[6], b[7]) for b in (basis[r] for r in rows)])
+    uk, us = _numbered([(o[7], o[8]) for o in offs])
+    pairs, exps = _numbered(vec([(map(v -> reinterpret(Int, v[k] + v[l]), (es.α, es.β, es.γ, es.η))..., a, c) for (k, a) in rs, (l, c) in us]))
+    eid = reshape(pairs, length(rs), length(us))
     # Sums of power parts by their position in the box of all possible sums: positions add up as the powers do
     lo = ntuple(i -> minimum(x -> x[i], rps) + minimum(x -> x[i], ups), Val(5))
     len = ntuple(i -> maximum(x -> x[i], rps) + maximum(x -> x[i], ups) - lo[i] + 1, Val(5))
@@ -170,75 +166,109 @@ function _element_table(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, es::ExponentSet
     for i in eachindex(number); number[i] == 0 || (push!(powers, Tuple(CartesianIndices(len)[i]) .+ lo .- 1); number[i] = length(powers)); end
     power = Matrix{Int32}(undef, length(ups), length(rps))
     Threads.@threads for p in eachindex(lr); for q in eachindex(lu); @inbounds power[q, p] = number[lr[p]+lu[q]]; end; end
-    # The sums in use, for every pair of a list of row parts and a list of shift parts (the lists of most exponent sets are the same)
-    lists(x, k) = (l = [Int32[] for _ in 1:nk]; for (a, b) in zip(x, k); push!(l[b], a); end; _numbered(map(y -> unique!(sort!(y)), l)))
+    # The sums in use, for every pair of a list of row parts and a list of shift parts (the lists of most sets are the same)
+    lists(x, k) = (l = [Int32[] for _ in 1:maximum(k)]; for (a, b) in zip(x, k); push!(l[b], a); end; _numbered(map(y -> unique!(sort!(y)), l)))
     (rl, rls), (ul, uls) = lists(rp, rk), lists(up, uk)
     used = [fill(false, length(powers)) for _ in rls, _ in uls]
     Threads.@threads for i in CartesianIndices(used)
         w = used[i]; for p in rls[i[1]], q in uls[i[2]]; @inbounds w[power[q, p]] = true; end
     end
     # the elements, one exponent part after the other
+    at = [CartesianIndex{2}[] for _ in exps]; for k in CartesianIndices(eid); push!(at[eid[k]], k); end
     place = zeros(Int32, length(powers), length(exps)); count = zeros(Int, length(exps))
     Threads.@threads for e in eachindex(exps)
         c = @view place[:, e]; n = 0
-        for i in unique((rl[k], ul[l]) for l in 1:nk, k in 1:nk if eid[k, l] == e); c .|= used[i...]; end
+        for i in unique((rl[k[1]], ul[k[2]]) for k in at[e]); c .|= used[i...]; end
         for p in eachindex(c); c[p] == 0 || (c[p] = (n += 1)); end
         count[e] = n
     end
-    keys = Vector{NTuple{8,Int}}(undef, sum(count)); base = cumsum([0; count])
+    keys = Vector{NTuple{11,Int}}(undef, sum(count)); base = cumsum([0; count])
     Threads.@threads for e in eachindex(exps)
         for p in eachindex(powers)
             place[p, e] == 0 || (place[p, e] += base[e]; keys[place[p, e]] = (powers[p]..., exps[e]...))
         end
     end
-    ElementTable{T}(_PlaceIndex(rp, rk, up, uk, power, eid, place), keys, Vector{T}(undef, length(keys)), sofs, hterms)
+    _PlaceIndex(rp, rk, up, uk, power, eid, place), keys
 end
 
-# Direct table (L ≥ 1 or the r₁₂ Gaussian). Values are filled when the table is built (no kernel prefetch of _compute_elements!).
+"Table for L = 0 without the r₁₂ Gaussian; the values are filled by `_compute_elements!`."
+function _element_table(Hφ::Vector{Vector{Tuple{K,Int,Int,T}}}, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int) where {K,T}
+    offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
+    index, keys = _number_elements(offs, es, basis, rows)
+    ElementTable{T}(index, [k[1:8] for k in keys], Vector{T}(undef, length(keys)), sofs, hterms)
+end
+
+# Direct table (L ≥ 1 or the r₁₂ Gaussian). Values are filled when the table is built.
 # L ≥ 1: each pair of row component a and column term component c is multiplied by the angular weight W_ac = Σ w r₁^p r₂^q r₁₂^s
-# (`Angular.angular_weight`). Gaussian (η > 0): elements from `element_gauss`, with the Q tables per (a, c, η) built first in
-# parallel and only read afterwards. Keys are the 8-tuple plus (η, a, c); values are Σ w × element(A+p, B+q, C+s, …).
+# (`Angular.angular_weight`): the value of a key is Σ w × element(A+p, B+q, C+s, …).
 function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, ntasks::Int, L::Int, ctx::IntegralContext{T};
                                unnatural::Bool=false, body=nothing) where {T}
-    R = length(rows); offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
-    nU = length(offs)
-    idx = Matrix{Int32}(undef, nU, R)
-    α, β, γ, η = es.α, es.β, es.γ, es.η
-    # key → index with per-shard dictionaries in parallel
-    ns = 256
-    shards = [Dict{NTuple{11,Int},Int32}() for _ in 1:ns]; locks = _spaced_locks(ns)
-    @sync for c in Iterators.partition(1:R, cld(R, 4ntasks))
-        Threads.@spawn for r in c
-            b = basis[rows[r]]
-            @inbounds for u in 1:nU
-                o = offs[u]
-                key = (b[1] + o[1] + 1, b[2] + o[2] + 1, b[3] + o[3] + 1, b[4] + o[4], b[5] + o[6] + 4o[5],
-                       reinterpret(Int, α[b[6]] + α[o[7]]), reinterpret(Int, β[b[6]] + β[o[7]]), reinterpret(Int, γ[b[6]] + γ[o[7]]),
-                       reinterpret(Int, η[b[6]] + η[o[7]]), b[7], o[8])
-                sh = Int(hash(key) % ns) + 1
-                lk = locks[16sh]; lock(lk); d = shards[sh]; id = get!(d, key, Int32(length(d) + 1)); unlock(lk)
-                idx[u, r] = Int32(sh - 1) << 23 | id
-            end
-        end
-    end
-    maximum(length, shards) < 2^23 || error("too many distinct elements (at most 2^23 per shard)")
-    base = cumsum([0; length.(shards)[1:end-1]])
-    keys = Vector{NTuple{11,Int}}(undef, sum(length, shards))
-    for sh in 1:ns, (k, id) in shards[sh]; keys[base[sh]+id] = k; end
-    Threads.@threads for r in 1:R
-        @inbounds for u in 1:nU
-            x = idx[u, r]
-            idx[u, r] = Int32(base[(x >> 23) + 1]) + (x & Int32(2^23 - 1))
-        end
-    end
+    offs, sofs, hterms = _shifts(Hφ, basis, ntasks)
+    index, keys = _number_elements(offs, es, basis, rows)
     # angular weights only for component pairs that occur in the keys (stage n uses ~n components at the ends)
     W = Dict((a, c) => [(p, T(w)) for (p, w) in (L == 0 ? [((0, 0, 0), 1 // 1)] : body === nothing ? Angular.angular_weight(L, a, c; unnatural=unnatural) : Angular.body_weight(L, a, c, body.w))]
              for (a, c) in unique((k[10], k[11]) for k in keys))
+    vals = Vector{T}(undef, length(keys))
+    gauss = [!iszero(reinterpret(Float64, k[9])) for k in keys]
+    for (f!, ids) in ((_plain_elements!, findall(!, gauss)), (_gauss_elements!, findall(gauss)))
+        isempty(ids) || (vals[ids] = f!(Vector{T}(undef, length(ids)), keys[ids], W, ctx, ntasks; L=L, unnatural=unnatural, body=body))
+    end
+    ElementTable{T}(index, NTuple{8,Int}[], vals, sofs, hterms)
+end
+
+"Elements without the Gaussian, summed with the angular weights `W`."
+function _plain_elements!(vals::Vector{T}, keys::Vector{NTuple{11,Int}}, W, ctx::IntegralContext{T}, ntasks::Int; L::Int, unnatural::Bool, body) where {T}
+    # No Gaussian: collect the 8-tuple elements shifted by the angular weights without duplicates, compute them with the
+    # L = 0 machinery (kernel prefetch, grouping by J, heaviest first), then sum.
+    # Elements whose angular integral vanishes exactly are skipped: if the σ and r₁₂ exponents do not depend on x = cos θ₁₂
+    # (βσ = 0, not split, γ sum 0) and the basis power C = k[3] − 1 of r₁₂ is even with 0 ≤ C < 2 l_min(a, c), then
+    # ∫ r₁₂^C W_ac dx = 0 (mirror pairs have (L+1)(L+2)/2 terms whose sum cancels to 0).
+    xfree = !ctx.split && isone(ctx.λ) && body === nothing      # W_k: few terms, no cancellation at large l_min
+    lmin = Dict(ac => (L == 0 || !xfree ? 0 : Angular.angular_lmin(L, ac...; unnatural=unnatural)) for ac in Base.keys(W))
+    zeroel(k) = xfree && iszero(reinterpret(Float64, k[8])) && (C = k[3] - 1; C >= 0 && iseven(C) && C < 2lmin[(k[10], k[11])])
+    # Odd C and even C ≥ 2 l_min use partial waves (Sack's expansion, src/partialwave.jl): one-dimensional quadrature per
+    # Legendre component of W, with a term count independent of L and no cancellation. Only l_min > 0 (a ≠ c) and powers of
+    # ln σ ≤ 2. `_PW_ENABLED[] = false` switches back to the monomial path (for checks).
+    comps = Dict(ac => (L >= 1 && xfree && _PW_ENABLED[] ? Angular.legendre_components(L, ac...; unnatural=unnatural) : nothing) for ac in Base.keys(W))
+    pwel(k) = xfree && iszero(reinterpret(Float64, k[8])) && comps[(k[10], k[11])] !== nothing && k[5] <= 2 &&
+              (C = k[3] - 1; C >= -1)
+    loc = [Set{NTuple{8,Int}}() for _ in 1:ntasks]
+    @sync for (t, c) in enumerate(Iterators.partition(eachindex(keys), max(1, cld(length(keys), ntasks))))
+        Threads.@spawn for i in c
+            local k = keys[i]
+            (zeroel(k) || pwel(k)) && continue
+            for ((p, q, s), _) in W[(k[10], k[11])]
+                push!(loc[t], (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8]))
+            end
+        end
+    end
+    bkeys = sort!(collect(reduce(union!, loc)))
+    bid = Dict(k => Int32(i) for (i, k) in enumerate(bkeys))
+    btab = _element_list(T, bkeys)
+    isempty(bkeys) || _compute_elements!(btab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
+    Threads.@threads for i in eachindex(keys)
+        local k = keys[i]
+        local v = zero(T)
+        zeroel(k) && (vals[i] = v; continue)
+        if pwel(k)
+            vals[i] = pw_element(ctx, comps[(k[10], k[11])], k[1] + 1, k[2] + 1, k[3] - 1, k[4], k[5],
+                                 reinterpret(Float64, k[6]), reinterpret(Float64, k[7]))
+            continue
+        end
+        for ((p, q, s), w) in W[(k[10], k[11])]
+            v += w * btab.vals[bid[(k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])]]
+        end
+        vals[i] = v
+    end
+    vals
+end
+
+# Elements with the Gaussian from tables per (a, c, η), or (a, b, c, η) for α ≠ β, that are built first in parallel and only read afterwards
+function _gauss_elements!(vals::Vector{T}, keys::Vector{NTuple{11,Int}}, W, ctx::IntegralContext{T}, ntasks::Int; kw...) where {T}
     # Gaussian tables: p, q ranges per (a, c, η), including the shifts by W
     need = Dict{NTuple{3,Int},NTuple{4,Int}}()
     need3 = Dict{NTuple{4,Int},NTuple{5,Int}}()                    # α ≠ β: (a, b, c, η) → ranges of C, m, q
     for k in keys
-        iszero(reinterpret(Float64, k[9])) && continue
         k[5] == 0 || throw(ArgumentError("the r₁₂ Gaussian requires no logarithm (j = 0)"))
         for ((p, q, s), _) in W[(k[10], k[11])]
             if k[6] != k[7]
@@ -269,73 +299,17 @@ function _element_table_direct(Hφ, es::ExponentSets, basis::Vector{Key}, rows, 
                                  reinterpret(Float64, g[4]), (r_[1], r_[2]), r_[3], (r_[4], r_[5]))
     end
     gtab3 = Dict(glist3[i][1] => gtabs3[i] for i in eachindex(glist3))
-    vals = Vector{T}(undef, length(keys))
-    if all(k -> iszero(reinterpret(Float64, k[9])), keys)
-        # No Gaussian: collect the 8-tuple elements shifted by the angular weights without duplicates, compute them with the
-        # L = 0 machinery (kernel prefetch, grouping by J, heaviest first), then sum.
-        # Elements whose angular integral vanishes exactly are skipped: if the σ and r₁₂ exponents do not depend on x = cos θ₁₂
-        # (βσ = 0, not split, γ sum 0) and the basis power C = k[3] − 1 of r₁₂ is even with 0 ≤ C < 2 l_min(a, c), then
-        # ∫ r₁₂^C W_ac dx = 0 (mirror pairs have (L+1)(L+2)/2 terms whose sum cancels to 0).
-        xfree = !ctx.split && isone(ctx.λ) && body === nothing      # W_k: few terms, no cancellation at large l_min
-        lmin = Dict(ac => (L == 0 || !xfree ? 0 : Angular.angular_lmin(L, ac...; unnatural=unnatural)) for ac in Base.keys(W))
-        zeroel(k) = xfree && iszero(reinterpret(Float64, k[8])) && (C = k[3] - 1; C >= 0 && iseven(C) && C < 2lmin[(k[10], k[11])])
-        # Odd C and even C ≥ 2 l_min use partial waves (Sack's expansion, src/partialwave.jl): one-dimensional quadrature per
-        # Legendre component of W, with a term count independent of L and no cancellation. Only l_min > 0 (a ≠ c) and powers of
-        # ln σ ≤ 2. `_PW_ENABLED[] = false` switches back to the monomial path (for checks).
-        comps = Dict(ac => (L >= 1 && xfree && _PW_ENABLED[] ? Angular.legendre_components(L, ac...; unnatural=unnatural) : nothing) for ac in Base.keys(W))
-        pwel(k) = xfree && iszero(reinterpret(Float64, k[8])) && comps[(k[10], k[11])] !== nothing && k[5] <= 2 &&
-                  (C = k[3] - 1; C >= -1)
-        loc = [Set{NTuple{8,Int}}() for _ in 1:ntasks]
-        @sync for (t, c) in enumerate(Iterators.partition(eachindex(keys), cld(length(keys), ntasks)))
-            Threads.@spawn for i in c
-                local k = keys[i]
-                (zeroel(k) || pwel(k)) && continue
-                for ((p, q, s), _) in W[(k[10], k[11])]
-                    push!(loc[t], (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8]))
-                end
-            end
+    most(i) = maximum(k -> k[i], keys) + maximum(x -> x[1][i], Iterators.flatten(values(W)))
+    even, all_ = (gauss_weights(T, most(1), most(2), e) for e in (true, false))
+    Threads.@threads :dynamic for i in eachindex(keys)
+        k = keys[i]; v = zero(T)
+        for ((p, q, s), w) in W[(k[10], k[11])]
+            K = (k[1] + p, k[2] + q, k[3] + s, k[4])
+            v += w * (k[6] == k[7] ? element_gauss(gtab[(k[6], k[8], k[9])], even, K...) : element_gauss(gtab3[(k[6], k[7], k[8], k[9])], all_, K...))
         end
-        bkeys = sort!(collect(reduce(union!, loc)))
-        bid = Dict(k => Int32(i) for (i, k) in enumerate(bkeys))
-        btab = _element_list(T, bkeys)
-        isempty(bkeys) || _compute_elements!(btab, ctx, ntasks, 5_000_000; prefetch=!ctx.split)
-        Threads.@threads for i in eachindex(keys)
-            local k = keys[i]
-            local v = zero(T)
-            zeroel(k) && (vals[i] = v; continue)
-            if pwel(k)
-                vals[i] = pw_element(ctx, comps[(k[10], k[11])], k[1] + 1, k[2] + 1, k[3] - 1, k[4], k[5],
-                                     reinterpret(Float64, k[6]), reinterpret(Float64, k[7]))
-                continue
-            end
-            for ((p, q, s), w) in W[(k[10], k[11])]
-                v += w * btab.vals[bid[(k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])]]
-            end
-            vals[i] = v
-        end
-        return ElementTable{T}(idx, NTuple{8,Int}[], vals, sofs, hterms)
+        vals[i] = v
     end
-    next = Threads.Atomic{Int}(1)
-    lock(ctx.store.excl) do      # writes to the kernel store: not while another assembly reads it without locks
-        @sync for _ in 1:ntasks
-            Threads.@spawn begin
-                local ec = ElementCache{T}()
-                while (i = Threads.atomic_add!(next, 1)) <= length(keys)
-                    local k = keys[i]
-                    local v = zero(T)
-                    local gt = iszero(reinterpret(Float64, k[9])) ? nothing :
-                               k[6] == k[7] ? gtab[(k[6], k[8], k[9])] : gtab3[(k[6], k[7], k[8], k[9])]
-                    for ((p, q, s), w) in W[(k[10], k[11])]
-                        v += w * (gt === nothing ?
-                                  _element_from_key!(ec, ctx, (k[1] + p, k[2] + q, k[3] + s, k[4], k[5], k[6], k[7], k[8])) :
-                                  element_gauss(gt, ctx.binom, k[1] + p, k[2] + q, k[3] + s, k[4]))
-                    end
-                    vals[i] = v
-                end
-            end
-        end
-    end
-    ElementTable{T}(idx, NTuple{8,Int}[], vals, sofs, hterms)
+    vals
 end
 
 "Element from its key (taken from `ctx.elems` if present)."

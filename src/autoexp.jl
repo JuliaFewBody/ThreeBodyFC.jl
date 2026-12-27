@@ -1,44 +1,5 @@
 # Automatic choice of exponent sets: add sets one at a time by their variational gain at a small stage (greedy).
 
-"""
-    exponent_grid(sys, d; nstates=1) -> (center, values, kind)
-
-Candidate grid of exponents for distance d (1 = r₁, 2 = r₂, 3 = r₁₂), centered from the two-body subsystem (`subsystems.jl`):
-- pairs bound by a single e^{−ζr} (Coulomb-like): the optimal ζ (μ|q_iq_j| for pure Coulomb attraction);
-- weakly bound pairs not captured by one exponent: geometric mean of the asymptotic decay κ = √(2μ(V∞ − E₀)) and the potential scale;
-- unbound pairs: the potential scale (`_pair_scale`), extended far downward;
-- purely repulsive pairs: negative values −c·2^{−k/2} (k = 0..8, `kind = :repulsive`), pulling the pair apart; c is the smaller
-  center of the other two (bound) pairs, or the pair's own scale.
-The grid is center × 2^{−k/2} (k = −2..6; −2..12 for unbound pairs). `nothing` for pairs without terms.
-"""
-function exponent_grid(sys::ThreeBody, d::Int; nstates::Int=1)
-    pp = pair_potentials(sys)[1][d]
-    (isempty(pp.terms) || isinf(pp.μ)) && return nothing
-    scale = _pair_scale(pp)
-    h = _hydrogenic_pair(pp)
-    z = h === nothing ? single_exponential(pp) : (ζ=h, E=-Inf)
-    single_ok = h !== nothing || (z.E < Float64(pp.asym) && z.ζ > 1e-4 * scale)
-    if single_ok
-        c, kind, ks = z.ζ, :single, -2:6
-    else
-        E0 = isfinite(pp.asym) ? pair_levels(pp; k=1).E[1] : -Inf
-        if isfinite(pp.asym) && E0 < Float64(pp.asym) - 1e-12
-            κ = sqrt(2 * Float64(pp.μ) * (Float64(pp.asym) - E0))
-            c, kind, ks = sqrt(κ * scale), :shallow, -2:8
-        elseif all(t -> t[1] > 0, pp.terms)
-            # purely repulsive (μ⁻ and e⁻, p and p in H₂⁺): negative exponents (e^{+|γ|r}). Normalizability needs the other two
-            # decays to compensate (α + γ > 0, β + γ > 0), so the scale is the smaller center of the other (bound) pairs
-            others = [exponent_grid(sys, e; nstates=nstates) for e in 1:3 if e != d]
-            cs = [g.center for g in others if g !== nothing && g.kind in (:single, :shallow)]
-            c = isempty(cs) ? scale : minimum(cs)
-            return (center=c, values=[_dyadic(-c * 2.0^(-k / 2)) for k in 0:8], kind=:repulsive)
-        else
-            c, kind, ks = scale, :unbound, -2:12
-        end
-    end
-    (center=c, values=[_dyadic(c * 2.0^(-k / 2)) for k in ks], kind=kind)
-end
-
 # Candidate classes for pruning in `auto_exponents`: single sets by the sign of γ, tail sets, and families by direction × up/down.
 # Grid index of a single set k_d = −2 log₂(|x_d| / |center_d|) (grid = center × 2^{−k/2}). Coarse representatives of single
 # sets are the checkerboard with even Σk (every point is one step from a coarse one); of families, lengths 2, 4, 8 and the longest.
@@ -481,168 +442,7 @@ function auto_exponents(sys::ThreeBody; n::Int=3, nstates::Int=1, symmetry=nothi
     (es=permute(mk(sets), πi), history=history)
 end
 
-"""
-    w2_rule(sys; coef=0.85) -> (w2, m, inrange)
-
-Rule of thumb for w₂ in σ = r₁ + w₂ r₂: w₂ ≈ coef · (m₂/m₁)^{1/4} (m₁, m₂ masses of particles 1, 2). Fitted on families of good
-bases (α = Z·m_red, β ∈ {1,2,4}·Z/2) for 4 ≤ m₁/m₂ ≤ 207; nearly independent of the nucleus (Z = 2–4) and the stage (4–8).
-`inrange` tells whether 4 ≤ m₁/m₂ ≤ 207 (values outside are unreliable). Useful as a start or center for `auto_w2`.
-"""
-function w2_rule(sys::ThreeBody; coef::Real=0.85)
-    m1, m2 = (parse(Float64, x) for x in sys.masses[1:2])
-    (isfinite(m1) && isfinite(m2) && m2 > 0) || throw(ArgumentError("w2_rule: masses of particles 1, 2 must be finite and positive"))
-    m = m1 / m2
-    (w2=coef * m^(-1 / 4), m=m, inrange=4 <= m <= 207)
-end
-
-"""
-    set_rule(sys; nsets=4) -> (es, c, Z, inrange, family)
-
-Exponent sets without search, from empirical rules in units of the cusp exponent c (= Z·μ_in, the grid center), fitted to the
-sets chosen by `auto_exponents`; the criterion is an error ratio ≤ 10 at the same Meff. Exchange-symmetric pure Coulomb systems
-(masses (m₁, m₁, m₃), charges (−,−,+Z)); for Z = 1 the rule switches with m = m₃/m₁ (each band has `inrange`):
-- m ≤ 0.1 **v7**: x = max(0.58, min(1, 0.59 (1/(18m))^0.6)), (α,β,γ) = (c,c,0), (xc,c,xc), (c/√2,c/√2,c), (c/√2,c/√2,2c) (heavy pair + light particle).
-- 0.1 < m ≤ 0.5 **v5**: (c,c,0), (√2c,√2c,−c/(2√2)), (c,c/√2,−c/(4√2)), (√2c,√2c,−c/√2).
-- 0.7 ≤ m ≤ 1.0 **v6** (near Ps⁻): (c,c,0), (c/2,c/2,−c/16), (c/2,c/(2√2),0), (c/2,c/2,−c/(16√2)).
-- m ≥ 1.5 **v2**: (c,c,0), (c/2,c/2,−c/8), (c/√2,c/4,0), (√2c,c/√2,−c/4).
-- 0.5 < m < 0.7 and 1.0 < m < 1.5 are outside every rule (the nearest band is returned with `inrange` false).
-Z ≥ 2 with m ≥ 3 (or m = ∞ with Z ≤ 3): **v3** (4 sets), and with `nsets=8` **v3'** (plus (2c,√2c,−c/2), (2√2c,√2c,−c/√2),
-(2√2c,c,−c/4), (c,c,−c/(16√2))). `family` is the chosen rule (:v2 :v3 :v3p :v5 :v6 :v7 :A_atomic).
-NoSymmetry heavy pairs (+,+,−) (masses (ma, mb, m₃), ma ≤ mb, q = ma/m₃, r = mb/ma, μ_h = ma mb/(ma+mb)/m₃; pdμ, ptμ, dtμ type;
-pass `symmetry=NoSymmetry()` for equal masses) use `family=:v7`: with c₁, c₂ the grid centers of pairs 1, 2 and
-x = max(0.58, min(1, 0.59 (q/18)^0.6)), (α,β,γ) = (c₁,c₂,0), (x c₁, c₂, x c₁), (c₁/√2, c₂/√2, c₁), (c₁/√2, c₂/√2, 2c₁).
-Range q ≥ 8.5, μ_h ≤ 30, 1 ≤ r ≤ 10 (r ≤ 5 for q < 13).
-"""
-function set_rule(sys::ThreeBody; nsets::Int=4, symmetry=nothing)
-    m1, m2, m3 = (parse(Float64, x) for x in sys.masses)
-    sy = symmetry === nothing ? default_symmetry(sys) : symmetry
-    _heavy_pair_shape(sys, m1, m2, m3) && (m1 != m2 || sy isa NoSymmetry) && return _set_rule_heavy(sys, m1, m2, m3, sy)
-    m1 == m2 || return _set_rule_atomic(sys, m1, m2, m3)
-    g = exponent_grid(sys, 1)
-    g === nothing && throw(ArgumentError("set_rule: no grid for the pair of particle 1"))
-    c = _dyadic(g.center)
-    μin = isfinite(m3) ? m1 * m3 / (m1 + m3) : m1
-    Zr = c / μin; Z = round(Int, Zr)
-    sym = default_symmetry(sys) isa Exchange
-    pp = pair_potentials(sys)[1][1]
-    m = m3 / m1                                   # mass ratio of the third particle (the Z = 1 rules switch on m)
-    nsets in (4, 8) || throw(ArgumentError("set_rule: nsets must be 4 or 8"))
-    nsets == 8 && Z == 1 && throw(ArgumentError("set_rule: no 8-set rule for Z = 1 (nsets=4)"))
-    D = _dyadic
-    base = sym && 1 <= Z <= 4 && abs(Zr - Z) < 0.05 && _hydrogenic_pair(pp) !== nothing
-    if Z == 1 && m <= 0.1
-        inr = 1 / 2000 <= m; fam = :v7          # v7 form
-        x = max(0.58, min(1.0, 0.59 * (1 / m / 18)^0.6))
-        a = [c, x * c, c / √2, c / √2]; b = [c, c, c / √2, c / √2]; γ = [0.0, x * c, c, 2c]
-    elseif Z == 1 && m <= 0.6
-        inr = m <= 0.5; fam = :v5
-        a = [c, √2 * c, c, √2 * c]; b = [c, √2 * c, c / √2, √2 * c]; γ = [0.0, -c / (2√2), -c / (4√2), -c / √2]
-    elseif Z == 1 && m <= 1.25
-        inr = 0.7 <= m <= 1.0; fam = :v6
-        a = [c, c / 2, c / 2, c / 2]; b = [c, c / 2, c / (2√2), c / 2]; γ = [0.0, -c / 16, 0.0, -c / (16√2)]
-    elseif Z == 1
-        inr = 1.5 <= m <= 7300 || !isfinite(m); fam = :v2
-        a = [c, c / 2, c / √2, √2 * c]; b = [c, c / 2, c / 4, c / √2]; γ = [0.0, -c / 8, 0.0, -c / 4]
-    else
-        inr = (isfinite(m) && 3 <= m <= 7300) || (!isfinite(m) && Z <= 3); fam = nsets == 8 ? :v3p : :v3
-        a = [c, √2 * c, 2c, c / √2]; b = [c, c, c, c / √2]; γ = [0.0, -c / 8, -c / (2√2), -c / 16]
-        if nsets == 8
-            append!(a, [2c, 2√2 * c, 2√2 * c, c]); append!(b, [√2 * c, √2 * c, c, c]); γ = vcat(γ, [-c / 2, -c / √2, -c / 4, -c / (16√2)])
-        end
-    end
-    (es=ExponentSets(D.(a), D.(b), D.(γ)), c=c, Z=Z, inrange=base && inr, family=fam, w2=nothing)
-end
-
-"""
-    theory_sets(sys; n, L, spin=:singlet, deep=false, prune=!deep) -> (es, nstates, symmetry, K, c, κ, inrange, rule)
-
-Exponent sets without search for the state 1s nL (`spin` = :singlet / :triplet) of a two-electron atom (charges (−,−,+Z), Z ≥ 2),
-from the cusp exponent c = Zμ and the decay κ = (Z−1)μ/n of the screened outer electron. The 5–7 sets are
-- (c, c, 0) (only for singlet S by default), a ladder (c, κ, 0), (c, 2κ, 0) (for L = 1 all κ·2^j ≤ c/2), and (c−κ, 0, κ)
-  ((c−κ/2, κ/2, κ/2) for L ≥ 2);
-- two inner sets by the order K of the three-body coalescence (¹S 0, ³S 2, otherwise L): (c/√2, c/√2, c−c/√2), (c/2, c/2, c/2) for K ≤ 1;
-  (c/2, c/2, c/2), (c/2, c/2, c/4) for K ≥ 2; (c/2, c/(2√2), c/(2√2)), (c/2, c/4, c/2) for triplets with L ≥ 2.
-`prune=false` (rule :thK10) keeps (c, c, 0) for every state and uses (c−κ, 0, κ) for L ≥ 2 too. `deep=true` (rule :thK11) is
-:thK10 with inner sets α ≠ β for all triplets, which pays off from stage 4.
-Solve with `symmetry` and `nstates` of the result; the state is the `nstates`-th root. `inrange` is true for the tested range (infinite
-nuclear mass, Z = 2–4).
-"""
-function theory_sets(sys::ThreeBody; n::Int, L::Int, spin::Symbol=:singlet, deep::Bool=false, prune::Bool=!deep)
-    spin in (:singlet, :triplet) || throw(ArgumentError("theory_sets: spin must be :singlet or :triplet"))
-    deep && prune && throw(ArgumentError("theory_sets: deep and prune cannot be combined (untested)"))
-    trip = spin === :triplet
-    0 <= L < n || throw(ArgumentError("theory_sets: 0 ≤ L < n required"))
-    (trip || L > 0 || n >= 1) || throw(ArgumentError("theory_sets: no such state"))
-    trip && L == 0 && n < 2 && throw(ArgumentError("theory_sets: ³S requires n ≥ 2"))
-    m1, m2, m3 = (parse(Float64, x) for x in sys.masses)
-    m1 == m2 || throw(ArgumentError("theory_sets: particles 1 and 2 must have equal masses (two electrons)"))
-    g = exponent_grid(sys, 1)
-    g === nothing && throw(ArgumentError("theory_sets: no exponent grid for the pair of particle 1"))
-    μ = isfinite(m3) ? m1 * m3 / (m1 + m3) : m1
-    Z = round(Int, g.center / μ); Z >= 2 || throw(ArgumentError("theory_sets: requires an atom with Z ≥ 2 (Z = 1 has no bound singly excited states)"))
-    c = Z * μ; κ = (Z - 1) * μ / n
-    K = L == 0 ? (trip ? 2 : 0) : L
-    ps = Tuple{Float64,Float64,Float64}[(c, c, 0.0)]
-    if L == 1
-        j = 0; while κ * 2.0^j < c / 2 + 1e-9; push!(ps, (c, κ * 2.0^j, 0.0)); j += 1; end
-    else
-        for j in 0:1; κ * 2.0^j < c - 1e-9 && push!(ps, (c, κ * 2.0^j, 0.0)); end
-    end
-    push!(ps, prune && L >= 2 ? (c - κ / 2, κ / 2, κ / 2) : (c - κ, 0.0, κ))   # thK13: δ = κ/2 for L ≥ 2
-    s2 = 1 / sqrt(2.0)
-    if K <= 1
-        if deep && trip && L == 1
-            gtp = c * sqrt(s2 * (1 - s2)); append!(ps, [(c * s2, c * (1 - s2), c * s2), (c * s2, gtp, gtp)])
-        else
-            append!(ps, [(c * s2, c * s2, c - c * s2), (c / 2, c / 2, c / 2)])
-        end
-    elseif trip && (L >= 2 || deep)
-        append!(ps, [(c / 2, c / (2sqrt(2.0)), c / (2sqrt(2.0))), (c / 2, c / 4, c / 2)])
-    else
-        append!(ps, [(c / 2, c / 2, c / 2), (c / 2, c / 2, c / 4)])
-    end
-    prune && (trip || L >= 1) && filter!(p -> p != (c, c, 0.0), ps)              # thK13: no core (c, c, 0) except for singlet S
-    es = binary_exponents(ExponentSets(getindex.(ps, 1), getindex.(ps, 2), getindex.(ps, 3)))
-    (es=es, nstates=n - max(L, Int(trip)), symmetry=Exchange(trip ? -1 : 1), K=K, c=c, κ=κ,
-     inrange=!isfinite(m3) && 2 <= Z <= 4, rule=deep ? :thK11 : prune ? :thK13 : :thK10)
-end
-
-# Z=1 heavy pair (+,+,−) of two heavy like-charged particles and one light opposite one (pdμ, dtμ type): 1–3 and 2–3 attractive, 1–2 repulsive, m₃ lightest
-function _heavy_pair_shape(sys::ThreeBody, m1, m2, m3)
-    (isfinite(m1) && isfinite(m2) && isfinite(m3) && m3 > 0 && m3 < min(m1, m2)) || return false
-    g1 = exponent_grid(sys, 1); g2 = exponent_grid(sys, 2); g3 = exponent_grid(sys, 3)
-    (g1 === nothing || g2 === nothing || g3 === nothing || g3.kind !== :repulsive) && return false
-    pps = pair_potentials(sys)[1]
-    (_hydrogenic_pair(pps[1]) !== nothing && _hydrogenic_pair(pps[2]) !== nothing) || return false
-    abs(g1.center / Float64(pps[1].μ) - 1) < 0.05 && abs(g2.center / Float64(pps[2].μ) - 1) < 0.05
-end
-
-# NoSymmetry heavy pairs (+,+,−) (pdμ, ptμ, dtμ type): the v7 ladder (γ > 0, lower bound 0.58 on x)
-function _set_rule_heavy(sys::ThreeBody, m1::Float64, m2::Float64, m3::Float64, sy)
-    c1 = _dyadic(exponent_grid(sys, 1).center); c2 = _dyadic(exponent_grid(sys, 2).center)
-    q = min(m1, m2) / m3; r = max(m1, m2) / min(m1, m2); μh = m1 * m2 / (m1 + m2) / m3
-    D = _dyadic; ns = sy isa NoSymmetry && m1 <= m2
-    x = max(0.58, min(1.0, 0.59 * (q / 18)^0.6))
-    a = [c1, x * c1, c1 / √2, c1 / √2]; b = [c2, c2, c2 / √2, c2 / √2]; γ = [0.0, x * c1, c1, 2c1]
-    inrange = ns && q >= 8.5 && μh <= 30 && 1 <= r <= 10 && !(q < 13 && r > 5)
-    (es=ExponentSets(D.(a), D.(b), D.(γ)), c=c1, Z=1, inrange=inrange, family=:v7, w2=nothing)
-end
-
-# NoSymmetry atomic type (m, 1, M) (μHe type, m₁ ≠ m₂): three sets of family A plus the w₂ rule
-function _set_rule_atomic(sys::ThreeBody, m1::Float64, m2::Float64, m3::Float64)
-    isfinite(m3) && isfinite(m1) && isfinite(m2) && m2 > 0 || throw(ArgumentError("set_rule: masses must be finite and positive"))
-    g2 = exponent_grid(sys, 2)
-    g2 === nothing && throw(ArgumentError("set_rule: no grid for the pair of particle 2"))
-    pp2 = pair_potentials(sys)[1][2]
-    Zr = g2.center / Float64(pp2.μ); Z = round(Int, Zr)
-    mred = m1 * m3 / (m1 + m3)
-    a = round(Z * mred * 2^20) / 2^20                   # α = Z·m_red (on the 2^{-20} grid)
-    es = ExponentSets(fill(a, 3), (Z / 2) .* [1.0, 2.0, 4.0], zeros(3))
-    wr = w2_rule(sys); w2 = round(wr.w2 * 2^20) / 2^20
-    inrange = default_symmetry(sys) isa NoSymmetry && 2 <= Z <= 4 && abs(Zr - Z) < 0.05 && 4 <= m1 / m2 <= 100 && m3 / m1 >= 8 &&
-              _hydrogenic_pair(pair_potentials(sys)[1][1]) !== nothing && _hydrogenic_pair(pp2) !== nothing
-    (es=es, c=a, Z=Z, inrange=inrange, family=:A_atomic, w2=w2)
-end
+_with_dedup(r::FCRule, d::Bool) = FCRule(; (f => getfield(r, f) for f in fieldnames(FCRule))..., dedup=d)
 
 """
     auto_w2(sys, es; n=3, kmax=6, refine=true, βσ=0.0, io=stdout, kwargs...) -> (w2, table)
@@ -653,8 +453,6 @@ at the same Meff (a differing Meff is printed). w₂ ≠ 1 requires NoSymmetry, 
 space, so it is not a `run_fc` default (the recommendation is printed). `table` lists (w2, E, Meff) in evaluation order. Other
 keywords go to `run_fc` (`rule` gets dedup=false for w₂ ≠ 1).
 """
-_with_dedup(r::FCRule, d::Bool) = FCRule(; (f => getfield(r, f) for f in fieldnames(FCRule))..., dedup=d)
-
 function auto_w2(sys::ThreeBody, es::ExponentSets; n::Int=3, kmax::Int=6, refine::Bool=true, βσ::Real=0.0,
                  io::IO=stdout, rule::FCRule=FCRule(), kwargs...)
     haskey(kwargs, :symmetry) && !(kwargs[:symmetry] isa NoSymmetry) && throw(ArgumentError("w₂ ≠ 1 requires NoSymmetry"))
@@ -737,6 +535,18 @@ function auto_form(sys::ThreeBody, es::ExponentSets; n::Int=3, nplan::Union{Noth
         end
         flush(io)
     end
+    # while the smallest w₂ of the candidates is the best form (`best()`), add half of it, down to 1/64; the rule is unchanged
+    function extend_w2(best)
+        while true
+            ws = [f for f in table if f.logvar.w2 != 1 && !f.logvar.split && !isempty(f.stages)]
+            isempty(ws) && break
+            e = argmin(f -> f.logvar.w2, ws)
+            (best() === e && e.logvar.w2 > 1 / 64) || break
+            w = e.logvar.w2 / 2
+            println(io, "  w₂ = ", e.logvar.w2, " is best at the end of the candidates → adding w₂ = ", w); flush(io)
+            runform(@sprintf("log1 w₂=%g", w), LogVariable(e.logvar.βσ; w2=w), e.rule)
+        end
+    end
     for (lab, lv, rl) in forms; runform(lab, lv, rl); end
     if nplan !== nothing
         # projected error at stage nplan from the ratio of stages n..n+2 (smaller is better); Inf without three stages or with ratio ≤ 1
@@ -749,16 +559,7 @@ function auto_form(sys::ThreeBody, es::ExponentSets; n::Int=3, nplan::Union{Noth
             (e / r^(nplan - n), e, r)
         end
         isempty(table[1].stages) && error("baseline form $(table[1].label) cannot be solved")
-        while true      # if the smallest w₂ on the grid wins, add half of it (as for the stage-n criterion)
-            ws = [f for f in table if f.logvar.w2 != 1 && !f.logvar.split && !isempty(f.stages)]
-            isempty(ws) && break
-            e = argmin(f -> f.logvar.w2, ws)
-            fb = argmin(f -> proj(f)[1], table)
-            (fb === e && e.logvar.w2 > 1 / 64) || break
-            w = e.logvar.w2 / 2
-            println(io, "  w₂ = ", e.logvar.w2, " is best at the end of the candidates → adding w₂ = ", w); flush(io)
-            runform(@sprintf("log1 w₂=%g", w), LogVariable(e.logvar.βσ; w2=w), e.rule)
-        end
+        extend_w2(() -> argmin(f -> proj(f)[1], table))
         @printf(io, "  decision (error projected to stage %d from the ratio of stages %d..%d, e_%d / r^%d):\n", nplan, n, n + 2, n, nplan - n)
         for f in table
             pj, e, r = proj(f)
@@ -779,19 +580,10 @@ function auto_form(sys::ThreeBody, es::ExponentSets; n::Int=3, nplan::Union{Noth
     Mref, Eref = base.stages[end][2], base.stages[end][3]
     # lowest E among the candidate's stages with Meff ≤ the baseline's Meff at stage n (nothing if none)
     bestok(f) = (ok = [s for s in f.stages if s[2] <= Mref]; isempty(ok) ? nothing : argmin(x -> x[3], ok))
-    # if the smallest w₂ on the grid wins, add half of it and compare again (until it is not at the end, or 1/64); the rule is unchanged
-    while true
-        ws = [f for f in table if f.logvar.w2 != 1 && !f.logvar.split && !isempty(f.stages)]
-        isempty(ws) && break
-        e = argmin(f -> f.logvar.w2, ws)
+    extend_w2() do
         cands = [(f, bestok(f)) for f in table[2:end]]
         cands = [(f, s) for (f, s) in cands if s !== nothing && s[3] < Eref]
-        isempty(cands) && break
-        fb = argmin(x -> x[2][3], cands)[1]
-        (fb === e && e.logvar.w2 > 1 / 64) || break
-        w = e.logvar.w2 / 2
-        println(io, "  w₂ = ", e.logvar.w2, " is best at the end of the candidates → adding w₂ = ", w); flush(io)
-        runform(@sprintf("log1 w₂=%g", w), LogVariable(e.logvar.βσ; w2=w), e.rule)
+        isempty(cands) ? nothing : argmin(x -> x[2][3], cands)[1]
     end
     # provisional E∞: geometric tail (tail_estimate) subtracted from the column with the lowest last E (guidance only; the last increment without three stages or a ratio in (0,1))
     ib = argmin(i -> isempty(table[i].stages) ? big(Inf) : table[i].stages[end][3], eachindex(table))

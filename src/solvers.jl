@@ -5,6 +5,8 @@
 # With the energy of the previous stage, H − σS is factored directly instead. If S is not positive definite in the
 # working precision or the iteration does not converge, the solve is reported as failed and the driver raises the
 # precision; a full eigendecomposition never runs automatically.
+# Excited states: Lanczos iteration with the factor of the ground state (`solve_above`), one solve per step; with matrices on disk, one
+# factorization and inverse iteration per state (`solve_excited`).
 
 using LinearAlgebra
 using GenericLinearAlgebra
@@ -302,23 +304,109 @@ end
 solve_excited(s::Solver, H, S, lower; kw...) = _with_note(canonical_roots(H, S, length(lower) + 1)[end], "excited:canonical")
 
 """
-    start_energies(H, S, k) -> (E, δ) or nothing
+    solve_above(s, H, S, ground, k; factor, start) -> Vector{Solution}
 
-Approximate lowest k eigenvalues to start excited states without previous energies: P = L⁻¹HL⁻ᵀ (S = LLᵀ) in the working
-precision, its eigenvalues in Float64. δ is the error scale of the Float64 step. `nothing` if S is not positive definite.
+The states 1:k, given the ground state, from a few factorizations of B = H − σS + c (SX)(SX)ᵀ (`X`: states found so far, lifted by c)
+instead of one per state. B⁻¹S has the largest eigenvalues 1/(E − σ) for the lowest states not yet found, and `_lanczos` finds them one
+after another, each step costing one solve with the factor. The first group uses `factor` = (L, σ) of the ground state, if given.
+Then B is factored at the energy of the last state found: that it is positive definite proves that no state was missed below, and the
+iteration goes on with it if states are left. The wave functions of the previous stage are not a better start than a vector of ones (232 and 240
+steps for 22 states of HD⁺). A state that cannot be found has method = :excited_failed and E = NaN.
 """
-function start_energies(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}, k::Int) where {T}
-    oz = size(H, 1) >= s.ozaki_min
-    trsm! = oz ? trsm_lower_ozaki! : ltri_solve!
-    L = fresh(S); _chol_fn(oz, nothing)(L) || return nothing
-    tril!(L)
-    P64 = _reduced64(H, L, trsm!)
-    (E=eigvals(Symmetric(P64), 1:min(k, size(P64, 1))), δ=max(1e-9, maximum(abs, P64) * 1e-12))
+function solve_above(s::CholeskyInverseIteration, H::AbstractMatrix{T}, S::AbstractMatrix{T}, ground::Solution{T}, k::Int;
+                     factor=nothing, start::Vector{T}=ones(T, size(S, 1))) where {T}
+    M = size(S, 1); k = min(k, M); sols = [ground]; X = [ground.c]; SX = [symv!(Vector{T}(undef, M), S, ground.c)]
+    B = factor === nothing ? _work_like(S) : factor.L; chol! = _chol_fn(M >= s.ozaki_min, nothing)
+    function positive()                                 # B at the energy of the last state found
+        σ = sols[end].E; c = 2 * (σ - sols[1].E) + abs(σ)
+        shifted_lower!(B, H, S, σ); add_lowrank_lower!(B, reduce(hcat, SX), c); chol!(B)
+    end
+    failed(why) = append!(sols, [Solution{T}(E=T(NaN), c=zeros(T, M), method=:excited_failed, residual=NaN, converged=false,
+                                             note="excited_failed:" * why) for _ in length(sols)+1:k])
+    x0 = start; again = false; k == 1 && return sols
+    σ = factor === nothing ? ground.E : factor.σ
+    factor !== nothing || positive() || return failed("not_positive_definite")
+    while true
+        n = length(sols); new = _lanczos(s, H, S, B, σ, X, SX, k - n, x0)
+        for (sol, Sx) in new; push!(sols, sol); push!(X, sol.c); push!(SX, Sx); end
+        ok = !isempty(new) && positive()
+        ok && length(sols) == k && return sols
+        if !ok                                          # once more from another vector
+            foreach(v -> resize!(v, n), (sols, X, SX))
+            again && return failed(isempty(new) ? "not_converged" : "state_missed")
+            again = true; x0 = T[isodd(i * (i + 1) ÷ 2) ? 4 : -2 for i in 1:M]
+            positive() || return failed("not_positive_definite")
+        end
+        σ = sols[end].E
+    end
 end
-"L⁻¹HL⁻ᵀ, symmetrized, in Float64."
-function _reduced64(H, L, trsm!)
-    P = _reduced(H, L, trsm!); P64 = Float64.(P); (P64 .+ P64') ./ 2
+
+# Steps without a new state before a new factorization. A factorization costs 30–50 steps (a solve and a product with S; M = 7,000–46,000);
+# starting again near the threshold saves few steps (HD⁺, 22 states: 256 steps with one factor, 172 + 124 with two).
+const _LANCZOS_WAIT = 80
+
+"""
+Up to `count` lowest states above those in `X` by Lanczos iteration for B⁻¹S from `x0` (B: factor for the shift σ), orthogonal in the S product,
+with all vectors kept orthogonal to each other and to `X`. Returns (solution, S x) in order from the lowest one. Ends before if no
+further state is found for `_LANCZOS_WAIT` steps.
+"""
+function _lanczos(s::CholeskyInverseIteration, H, S, B, σ, X, SX, count, x0::Vector{T}) where {T}
+    M = length(x0); V = Vector{T}[]; SV = Vector{T}[]; a = T[]; b = T[]; u = Float64(eps(T))
+    tol = max(s.restol, sqrt(u)); goal = s.etol_rel > 0 ? 1e-3 * tol : sqrt(u) / 10; n = 0; since = 0
+    x = copy(x0)
+    function orthogonalize!(x); for _ in 1:2; _project!(x, X, SX); _project!(x, V, SV); end; x; end
+    function add!(x)                                    # the next basis vector; false if x lies in the space already
+        big = norm(x); orthogonalize!(x); norm(x) > 1e6 * u * big || return zero(T)
+        Sx = symv!(similar(x), S, x); r = sqrt(dot(x, Sx)); push!(V, x ./ r); push!(SV, Sx ./ r); r
+    end
+    iszero(add!(x)) && return Tuple{Solution{T},Vector{T}}[]
+    while true
+        m = length(V); x = llt_solve!(copy(SV[m]), B); push!(a, dot(SV[m], x)); r = add!(x); full = iszero(r)
+        if full || m % 4 == 0
+            R = _ritz(a, b, min(count, m)); rest = [Float64(r * abs(y[end]) / abs(θ)) for (θ, y) in R]
+            now = something(findfirst(>(goal), rest), length(rest) + 1) - 1
+            now > n && (n = now; since = m)
+            if full || n == count || m - since >= (n == 0 ? 300 : _LANCZOS_WAIT)
+                out = Tuple{Solution{T},Vector{T}}[]
+                for (θ, y) in R[1:n]
+                    z = _combine(V, y); Sz = symv!(similar(z), S, z); q = inv(sqrt(dot(z, Sz))); z .*= q; Sz .*= q
+                    Hz = symv!(similar(z), H, z); E = dot(z, Hz); res = _residual_from(Hz, Sz, E)
+                    res < tol || break
+                    push!(out, (Solution{T}(E=E, c=z, method=:cholesky_lift, residual=res, converged=true, iterations=m), Sz))
+                end
+                (full || length(out) == n || goal < 100u) && return out
+                goal = max(goal / 1000, 10u); n = length(out); since = m         # the residual test asks for more
+            end
+        end
+        push!(b, r)
+    end
 end
+"The largest `count` eigenvalues of the symmetric tridiagonal matrix (a, b) with vectors: Float64 values refined by Rayleigh quotient iteration."
+function _ritz(a::Vector{T}, b::Vector{T}, count::Int) where {T}
+    m = length(a); m == 1 && return [(a[1], [one(T)])]
+    scale = Float64(maximum(abs, a)); F = eigen(SymTridiagonal(Float64.(a ./ T(scale)), Float64.(b ./ T(scale))))
+    map(m:-1:m-count+1) do k
+        y = T.(F.vectors[:, k]); θ = T(F.values[k]) * T(scale)
+        for _ in 1:8
+            z = lu(Tridiagonal(copy(b), a .- θ, copy(b)); check=false) \ y; all(isfinite, z) || break; y = z ./ norm(z)
+            new = sum(i -> y[i] * (a[i] * y[i] + (i < m ? 2 * b[i] * y[i+1] : zero(T))), 1:m)
+            done = abs(new - θ) <= 100 * eps(T) * abs(new); θ = new; done && break
+        end
+        (θ, y)
+    end
+end
+"x − Q (SQ)ᵀ x in place: takes the parts along the S-orthonormal vectors Q out of x."
+function _project!(x::Vector{T}, Q, SQ) where {T}
+    isempty(Q) && return x
+    a = Vector{T}(undef, length(Q)); Threads.@threads for i in eachindex(Q); a[i] = dot(SQ[i], x); end
+    _by_rows(rows -> for (q, c) in zip(Q, a); @inbounds for r in rows; x[r] -= c * q[r]; end; end, length(x))
+    x
+end
+function _combine(V::Vector{Vector{T}}, y) where {T}
+    x = zeros(T, length(V[1])); _by_rows(rows -> for (v, c) in zip(V, y); @inbounds for r in rows; x[r] += c * v[r]; end; end, length(x)); x
+end
+_by_rows(f, M::Int) = @sync for rows in Iterators.partition(1:M, cld(M, Threads.nthreads())); Threads.@spawn f(rows); end
+
 function _reduced(H, L, trsm!)
     Y = H isa Packed ? Matrix(H) : fresh(H); trsm!(Y, L)    # L⁻¹H (dense)
     P = permutedims(Y); trsm!(P, L)                             # L⁻¹HL⁻ᵀ (H symmetric)

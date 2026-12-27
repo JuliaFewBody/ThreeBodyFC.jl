@@ -8,16 +8,6 @@
 
 using Serialization
 
-"CPU time of this process in seconds (from /proc on Linux; NaN otherwise)."
-function cputime()
-    try
-        f = split(read("/proc/self/stat", String))
-        (parse(Int, f[14]) + parse(Int, f[15])) / 100
-    catch
-        NaN
-    end
-end
-
 const RESULT_COLUMNS = ["n", "M", "Msolved", "E", "error", "method", "residual", "converged", "iterations",
                         "ndropped", "sets", "t_build", "t_solve", "cpu_build", "cpu_solve", "resumed", "note", "nexact"]
 

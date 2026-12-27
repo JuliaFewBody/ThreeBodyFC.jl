@@ -220,20 +220,31 @@ function gauss_table(::Type{T}, a::Float64, c::Float64, η::Float64, pr::NTuple{
     GaussTable{T}(pmin, pmax, qmin, qmax, Q[:, 1, :], h)
 end
 
-"I(A,B,C,D) (A, B ≥ 0) from table `tab`; `binom` is the table of C(n,k) (`ctx.binom`)."
-function element_gauss(tab::GaussTable{T}, binom::Matrix{T}, A::Int, B::Int, C::Int, D::Int) where {T}
-    (A >= 0 && B >= 0) || throw(ArgumentError("element_gauss: A, B ≥ 0 required (A=$A, B=$B)"))
-    s = zero(T)
-    for i in 0:A, k in 0:B
-        m = i + k
-        isodd(m) && continue
-        p = C + m + 1; q = D + A + B - m
-        (tab.pmin <= p <= tab.pmax && tab.qmin <= q <= tab.qmax) ||
-            throw(ArgumentError("element_gauss: outside the table (p=$p, q=$q; table p=$(tab.pmin):$(tab.pmax), q=$(tab.qmin):$(tab.qmax))"))
-        t = binom[A+1, i+1] * binom[B+1, k+1] * tab.Q[p-tab.pmin+1, q-tab.qmin+1] * 2 / (m + 1)
-        s += isodd(k) ? -t : t
+"""
+    gauss_weights(T, Amax, Bmax, even) -> w
+
+r₁^A r₂^B = 2^{−A−B} Σ_m c_m s^{A+B−m} t^m with integers c_m = Σ_{i+k=m} C(A,i) C(B,k) (−1)^k. `w[A+1, B+1][m+1]` is c_m 2^{−A−B−1}, for `even`
+(α = β) with the t integral of t^m, 2/(m+1) for even m and 0 for odd m.
+"""
+gauss_weights(::Type{T}, Amax::Int, Bmax::Int, even::Bool) where {T} = map(CartesianIndices((0:Amax, 0:Bmax))) do I
+    A, B = Tuple(I)
+    map(0:A+B) do m
+        c = sum(binomial(big(A), m - k) * binomial(big(B), k) * (isodd(k) ? -1 : 1) for k in max(0, m - A):min(m, B))
+        T(!even ? c : isodd(m) ? big(0) : 2c) / T(even ? m + 1 : 1) / T(2)^(A + B + 1)
     end
-    s / T(2)^(A + B + 1)
+end
+
+"I(A,B,C,D) (A, B ≥ 0) from table `tab` and the weights `gauss_weights(T, …, true)`."
+function element_gauss(tab::GaussTable{T}, w::AbstractMatrix{Vector{T}}, A::Int, B::Int, C::Int, D::Int) where {T}
+    (A >= 0 && B >= 0) || throw(ArgumentError("element_gauss: A, B ≥ 0 required (A=$A, B=$B)"))
+    AB = A + B; m = AB - isodd(AB)                      # the largest m
+    (tab.pmin <= C + 1 && C + m + 1 <= tab.pmax && tab.qmin <= D + AB - m && D + AB <= tab.qmax) ||
+        throw(ArgumentError("element_gauss: outside the table (A=$A, B=$B, C=$C, D=$D; table p=$(tab.pmin):$(tab.pmax), q=$(tab.qmin):$(tab.qmax))"))
+    s = zero(T)
+    for (m, x) in enumerate(w[A+1, B+1])                # x: weight of t^{m−1}
+        iszero(x) || (s += x * tab.Q[C+m-tab.pmin+1, D+AB-m+1-tab.qmin+1])
+    end
+    s
 end
 
 "Range ((pmin, pmax), (qmin, qmax)) of the table needed for I(A,B,C,D)."
@@ -275,15 +286,14 @@ function gauss_table3(::Type{T}, a::Float64, b::Float64, c::Float64, η::Float64
     GaussTable3{T}(pmin, pmax, mmax, qmin, qmax, Q, h)
 end
 
-function element_gauss(tab::GaussTable3{T}, binom::Matrix{T}, A::Int, B::Int, C::Int, D::Int) where {T}
+"I(A,B,C,D) (A, B ≥ 0) from table `tab` and the weights `gauss_weights(T, …, false)`."
+function element_gauss(tab::GaussTable3{T}, w::AbstractMatrix{Vector{T}}, A::Int, B::Int, C::Int, D::Int) where {T}
     (A >= 0 && B >= 0) || throw(ArgumentError("element_gauss: A, B ≥ 0 required (A=$A, B=$B)"))
     (tab.pmin <= C <= tab.pmax && A + B <= tab.mmax && tab.qmin <= D && D + A + B <= tab.qmax) ||
         throw(ArgumentError("element_gauss: outside the table (A=$A, B=$B, C=$C, D=$D)"))
     s = zero(T)
-    for i in 0:A, k in 0:B
-        m = i + k
-        t = binom[A+1, i+1] * binom[B+1, k+1] * tab.Q[C-tab.pmin+1, m+1, D+A+B-m-tab.qmin+1]
-        s += isodd(k) ? -t : t
+    for (m, x) in enumerate(w[A+1, B+1])
+        iszero(x) || (s += x * tab.Q[C-tab.pmin+1, m, D+A+B-m+1-tab.qmin+1])
     end
-    s / T(2)^(A + B + 1)
+    s
 end

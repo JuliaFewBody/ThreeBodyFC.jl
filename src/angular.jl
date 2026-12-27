@@ -35,24 +35,8 @@ conjp(p::P) = (r = P(); for (m, c) in p; add!(r, m, conj(c) * (im)^(0)); end; r)
 function mul(a::P, b::P)
     r = P(); for (m, c) in a, (n, d) in b; add!(r, m .+ n, c * d); end; r
 end
-"""
-    weight(L, a, c)
-
-Evaluate W_ac at r₁ = (0,0,R₁), r₂ = (R₂ sinθ, 0, R₂ cosθ) and return it as a polynomial Dict{(i,j,k)} in R₁, R₂, R₁₂ (even powers).
-"""
 # prefactor v = z₁u₂ − z₂u₁ for unnatural parity
 vpoly() = P((0, 0, 1, 1, 0, 0) => one(Q), (0, 0, 1, 0, 1, 0) => Q(im), (1, 0, 0, 0, 0, 1) => -one(Q), (0, 1, 0, 0, 0, 1) => -Q(im))
-function _weight_full(L, a, c, p=0)
-    Ta = [p == 0 ? upow(a, L - a) : mul(vpoly(), upow(a, L - 1 - a))]; Tc = [p == 0 ? upow(c, L - c) : mul(vpoly(), upow(c, L - 1 - c))]
-    for _ in 1:2L; push!(Ta, lminus(Ta[end])); push!(Tc, lminus(Tc[end])); end
-    W = P()
-    for (k, M) in enumerate(L:-1:-L)
-        # squared normalization of the lowering operator: Π_{M'=M+1}^{L} (L+M')(L−M'+1)
-        n2 = prod(big(L + Mp) * (L - Mp + 1) for Mp in M+1:L; init=big(1))
-        plus!(W, scale(mul(conjp(Ta[k]), Tc[k]), 1 // n2))
-    end
-    _frame_reduce(W)
-end
 
 # ── Lowering per particle ──────────────────────────────────────────────────────────────
 # L₋ = L₋⁽¹⁾ + L₋⁽²⁾ commute, so the multiplet of f₁(r⃗₁) f₂(r⃗₂) is T^{L−k} = Σ_j C(k, j) (L₋⁽¹⁾)^j f₁ · (L₋⁽²⁾)^{k−j} f₂.
@@ -103,6 +87,11 @@ function _multiplet_frame(L, a, p)
 end
 const _MFCACHE = Dict{NTuple{3,Int},Vector{P}}()     # frame multiplets per component (reused by all (L+1)(L+2)/2 pairs; caller holds _LOCK)
 _multiplet_frame_cached(L, a, p) = get!(() -> _multiplet_frame(L, a, p), _MFCACHE, (L, a, p))
+"""
+    weight(L, a, c)
+
+Evaluate W_ac at r₁ = (0,0,R₁), r₂ = (R₂ sinθ, 0, R₂ cosθ) and return it as a polynomial Dict{(i,j,k)} in R₁, R₂, R₁₂ (even powers).
+"""
 function weight(L, a, c, p=0)
     Ta = _multiplet_frame_cached(L, a, p); Tc = _multiplet_frame_cached(L, c, p)
     W = P()
@@ -228,26 +217,6 @@ end
 # Field order: T, ∂x₁, ∂y₁, ∂z₁, ∂x₂, ∂y₂, ∂z₂, ∇₁²T, ∇₂²T, ∇₁·∇₂T. Weights w_M = 1/(squared lowering normalization), so
 # Σ_M w_M conj(T_a^M) T_c^M = W_ac (the same sum as weight).
 const _FCACHE = Dict{NTuple{4,Int},Vector{Tuple{Rational{BigInt},Vector{Vector{Tuple{NTuple{3,Int},Complex{Rational{BigInt}}}}}}}}()
-# reference implementation for checks (lowers a six-variable polynomial 2L times; slow for large L)
-function _component_fields_full(L::Int, a::Int; unnatural::Bool=false)
-    p = Int(unnatural)
-    begin
-        begin
-            T = [p == 0 ? upow(a, L - a) : mul(vpoly(), upow(a, L - 1 - a))]
-            for _ in 1:2L; push!(T, lminus(T[end])); end
-            frame(q::P) = sort!([((m[3], m[4], m[6]), c) for (m, c) in q if m[1] == 0 && m[2] == 0 && m[5] == 0])
-            map(enumerate(L:-1:-L)) do (k, M)
-                n2 = prod(big(L + Mp) * (L - Mp + 1) for Mp in M+1:L; init=big(1))
-                t = T[k]
-                g = [deriv(t, i) for i in 1:6]
-                lap1 = plus!(plus!(deriv(g[1], 1), deriv(g[2], 2)), deriv(g[3], 3))
-                lap2 = plus!(plus!(deriv(g[4], 4), deriv(g[5], 5)), deriv(g[6], 6))
-                mp = plus!(plus!(deriv(g[1], 4), deriv(g[2], 5)), deriv(g[3], 6))
-                (1 // n2, [frame(q) for q in (t, g..., lap1, lap2, mp)])
-            end
-        end
-    end
-end
 
 function component_fields(L::Int, a::Int; unnatural::Bool=false)
     p = Int(unnatural)

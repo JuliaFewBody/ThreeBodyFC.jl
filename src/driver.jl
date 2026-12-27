@@ -125,10 +125,6 @@ function _to_products(basis::Vector{Key}, c::AbstractVector{T}, hd) where {T}
     ks = sort!(collect(keys(d))); ks, T[d[k] for k in ks]
 end
 
-# Excited states start from `start_energies` while a state's last decrease is above _ROUGH_DE·|E| and M ≤ _ROUGH_MAX_M.
-const _ROUGH_DE = 1e-7
-const _ROUGH_MAX_M = 8000
-
 """
     run_fc(sys, es; stages, T, rule, engine, logvar, symmetry, solver, normalize, reference, io, ndigits, ...)
 
@@ -152,9 +148,9 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   On a stop, the results so far are returned.
 - `E0`, `dE0`: upper bound of the first stage's eigenvalue (e.g. the previous E) and its decrease; with them the first stage
   already uses inverse iteration on H − σS (later stages use the previous E automatically).
-- `nstates = k`: the lowest k states of the symmetry (excited states by lifted inverse iteration, `solve_excited`;
-  `r.states`, `r.errors`). The first stage without previous energies starts from Float64 eigenvalues of L⁻¹HL⁻ᵀ; without `E0`,
-  lower stages are solved as warm-up (not in the results).
+- `nstates = k`: the lowest k states of the symmetry (`r.states`, `r.errors`). The excited states come from a few factorizations together
+  (`solve_above`), or one by one when the matrices are factored on disk (`solve_excited`). Without `E0`, lower stages are solved as
+  warm-up (not in the results).
 - `spill = :auto` (packed matrices only): per stage, the first storage whose estimate fits `max_mem_gb`: `:none` (all in RAM),
   `:H`, `:HS` (H, or H and S, in memory-mapped files in `spill_dir`, deleted on creation), `:HSL` (the Cholesky storage too, factored out of
   core within `ooc_budget_gb`; default 1/8 of a matrix, or what `max_mem_gb` leaves with `:auto`). `:H` and `:HS` are bit-identical to RAM, `:HSL` agrees up to rounding.
@@ -420,7 +416,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
             println(io, "hint: FCRule(dedup=false) lets the next stage reuse this factorization (it spans the same space)")
             ddnote[] = true
         end
-        kp = kp0 && !dd ? Ref{Any}(nothing) : nothing
+        kp = (kp0 && !dd) || (nstates > 1 && solver isa CholeskyInverseIteration) ? Ref{Any}(nothing) : nothing     # or to the excited states
         fac !== nothing && C !== nothing && (fac = nothing)
         okw = solver isa CholeskyInverseIteration ? (; ooc=ooc, reuse=fac, keep=kp) : (;)
         fac = nothing; fackeys = Key[]
@@ -439,32 +435,10 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
         # if the ground state hit the precision wall, this stage is re-solved, so excited states are skipped
         chol = solver isa CholeskyInverseIteration
         if nstates > 1 && !((chol && sol.method !== :cholesky) || (auto_precision && drop_exact && suspicious))
-            if !chol                                            # an explicit non-Cholesky solver (checks at small M)
-                te = time()
-                append!(sols, canonical_roots(H, S, nstates)[2:end])
-                append!(tst, fill((time() - te) / (nstates - 1), nstates - 1))
-            else
-                known = Eprevs !== nothing && length(Eprevs) >= nstates
-                # While the energies still change much from stage to stage, the previous ones are poor shifts (over 100
-                # iterations per state); Float64 eigenvalues of P are better and cheap for such small M.
-                rough = known && size(S, 1) <= _ROUGH_MAX_M && (dEprevs === nothing || length(dEprevs) < nstates ||
-                        any(j -> !(abs(dEprevs[j]) <= _ROUGH_DE * abs(Eprevs[j])), 2:nstates))
-                g = known && !rough ? nothing : start_energies(solver, H, S, nstates)
-                rough && g !== nothing && length(g.E) >= nstates && (known = false)
-                σs = known ? Eprevs : g === nothing ? T[] : T.(g.E)
-                _release!(size(S, 1))
-                work = _work_like(S, ooc)
-                for j in 2:min(nstates, length(σs))
-                    te = time()
-                    d = !known ? g.δ : dEprevs === nothing || length(dEprevs) < j ? nothing : dEprevs[j]
-                    push!(sols, solve_excited(solver, H, S, sols; σ0=σs[j], δ0=d, work=work, ooc=ooc))
-                    push!(tst, time() - te)
-                end
-                work = nothing
-            end
+            _excited_states!(sols, tst, solver, H, S, nstates, kp === nothing ? nothing : kp[], Eprevs, dEprevs, ooc)
         end
         Msolve = size(S, 1)
-        if kp !== nothing && kp[] !== nothing && sol.method === :cholesky
+        if kp !== nothing && kp[] !== nothing && nstates == 1 && sol.method === :cholesky
             fac = kp[]; fackeys = copy(basis)
         end
         kp = nothing
@@ -569,6 +543,25 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     results
 end
 
+"""
+The states 2 … `nstates` of one stage, added to `sols` (their times to `tst`). `fac`: the factor of H − σS of the ground state; `E`, `δ`:
+energies of the previous stage and their last decreases (used only for factorizations on disk). Each may be `nothing`.
+"""
+function _excited_states!(sols::Vector{Solution{T}}, tst::Vector{Float64}, solver::Solver, H, S, nstates::Int, fac, E, δ, ooc) where {T}
+    te = time()
+    if !(solver isa CholeskyInverseIteration)               # an explicit other solver (checks at small M)
+        append!(sols, canonical_roots(H, S, nstates)[2:end])
+    elseif ooc === nothing || E === nothing || length(E) < nstates      # (the first stage solved is small)
+        append!(sols, solve_above(solver, H, S, sols[1], nstates; factor=fac)[2:end])
+    else                                                    # factored on disk a solve costs too much for many iterations with one factor
+        _release!(size(S, 1)); work = _work_like(S, ooc)
+        for j in 2:min(nstates, size(S, 1))
+            push!(sols, solve_excited(solver, H, S, sols; σ0=E[j], δ0=δ === nothing || length(δ) < j ? nothing : δ[j], work=work, ooc=ooc))
+        end
+    end
+    append!(tst, fill((time() - te) / max(1, length(sols) - 1), length(sols) - 1))
+end
+
 "The previous order prev (those present in b) first, then the rest of b in b's order."
 function _prefix_order(prev::Vector{Key}, b::Vector{Key})
     isempty(prev) && return b
@@ -577,14 +570,6 @@ function _prefix_order(prev::Vector{Key}, b::Vector{Key})
     seen = Set(front)
     [front; Key[k for k in b if !(k in seen)]]
 end
-
-# Drop the threads' last-task references (assembly tables, Cholesky storage), run a full GC and return freed heap to the
-# OS (malloc_trim, Linux). Only on the root task (not when auto_exponents evaluates candidates in parallel). With `M`, small
-# matrices skip it.
-_release!() = current_task() === Base.roottask ? (release_task_refs(); GC.gc(); _trim_heap(); nothing) : nothing
-_release!(M::Integer) = M >= _RELEASE_MIN ? _release!() : nothing
-const _RELEASE_MIN = 2000
-_trim_heap() = (Sys.islinux() && ccall(:malloc_trim, Cint, (Csize_t,), 0); nothing)
 
 const _bits = Integrals._workbits
 
@@ -851,67 +836,6 @@ end
 # Default mode: run with only the system
 # ---------------------------------------------------------------------------
 
-"Hydrogen-like decay κ = μ|c| from the attractive Coulomb term between particle i (1 or 2) and particle 3; nothing if absent."
-function _hydrogenic_decay(sys::ThreeBody, i::Int)
-    pow = i == 1 ? (-1, 0, 0) : (0, -1, 0)
-    c = sum((_parse_rat(t.c) for t in sys.terms if t.pow == pow); init=0 // 1)
-    c < 0 || return nothing
-    m(s) = s == "Inf" ? Inf : Float64(_big(() -> exact(BigFloat, s)))
-    mi, m3 = m(sys.masses[i]), m(sys.masses[3])
-    μ = isinf(m3) ? mi : isinf(mi) ? m3 : mi * m3 / (mi + m3)
-    isfinite(μ) || return nothing
-    μ * Float64(-c)
-end
-_dyadic(x; bits=20) = round(x * 2.0^bits) / 2.0^bits     # non-binary exponents break S through rounded sums
-
-"""
-    default_exponents(sys) -> ExponentSets
-
-Default exponent sets: hydrogen-like decays κᵢ = μᵢ₃ |qᵢq₃| from the attractive Coulomb terms with particle 3, and two sets
-with 1 and 1/4 times κ₂ on the side of particle 2 (for a diffuse outer particle); κ = 1 without such a term.
-"""
-function default_exponents(sys::ThreeBody)
-    κ = [something(_hydrogenic_decay(sys, i), 1.0) for i in 1:2]
-    ExponentSets(fill(_dyadic(κ[1]), 2), [_dyadic(κ[2] * s) for s in (1.0, 0.25)], zeros(2))
-end
-
-"Exchange(+1) if there is an exchange-symmetric identical pair (reordered internally if needed), otherwise NoSymmetry()."
-default_symmetry(sys::ThreeBody) = exchange_order(sys) === nothing ? NoSymmetry() : Exchange(+1)
-
-"""
-    default_sets(sys; symmetry, nstates=1, L=0, unnatural=false) -> (es, rule, inrange)
-
-Exponent sets used by `run_fc(sys)`, the first that applies:
-1. `theory_sets` for two-electron atoms with Z ≥ 2 (:thK13; for the highest requested root, ground and excited states);
-2. `set_rule` for ground states with L = 0 inside its tested range (H⁻, Ps⁻, muonic molecules, …; :v2–:v7);
-3. `default_exponents`, two sets from the hydrogen-like decays (:simple), when no rule is known for the system.
-`inrange` tells whether the system lies in the range where the rule was tested (false for :simple).
-"""
-function default_sets(sys::ThreeBody; symmetry::Symmetry=default_symmetry(sys), nstates::Int=1, L::Int=0, unnatural::Bool=false)
-    sysi, _, π = orient(sys, nothing, symmetry; io=devnull)       # exponents in internal numbering, returned in input numbering
-    back(es) = permute(es, _inverse(π))
-    if !unnatural && symmetry isa Exchange && _two_electron_atom(sysi)
-        trip = symmetry.sign < 0
-        th = theory_sets(sysi; n=nstates + max(L, Int(trip)), L=L, spin=trip ? :triplet : :singlet)
-        return (es=back(th.es), rule=th.rule, inrange=th.inrange)
-    end
-    if !unnatural && L == 0 && nstates == 1 && !(symmetry isa Exchange && symmetry.sign < 0)
-        r = try set_rule(sysi; symmetry=symmetry) catch e; e isa ArgumentError ? nothing : rethrow() end
-        r === nothing || !r.inrange || r.w2 !== nothing || return (es=back(r.es), rule=r.family, inrange=true)
-    end
-    (es=back(default_exponents(sysi)), rule=:simple, inrange=false)
-end
-
-# Two electrons and a much heavier nucleus with integer Z ≥ 2, attractive hydrogen-like pairs with particle 3
-function _two_electron_atom(sys::ThreeBody)
-    m1, m2, m3 = (parse(Float64, x) for x in sys.masses)
-    m1 == m2 && m3 >= 1000 * m1 || return false
-    κ = _hydrogenic_decay(sys, 1)
-    (κ === nothing || _hydrogenic_decay(sys, 2) === nothing) && return false
-    Z = κ / (isfinite(m3) ? m1 * m3 / (m1 + m3) : m1)
-    round(Int, Z) >= 2 && abs(Z - round(Z)) < 1e-6 && _hydrogenic_pair(pair_potentials(sys)[1][1]) !== nothing
-end
-
 """
     run_fc(sys; sets=:rule, kwargs...)
 
@@ -929,12 +853,6 @@ function run_fc(sys::ThreeBody; symmetry=nothing, sets::Symbol=:rule, io::IO=std
     println(io, "next: more stages (stages=1:5)", d.rule === :simple ? ", optimize exponents (auto_exponents, optimize_exponents)" : "",
             _logvar_hint(sys, sym, get(kwargs, :logvar, LogVariable())))
     r
-end
-function _default_sets(sys, sym, sets::Symbol; nstates::Int=1, L::Int=0, unnatural::Bool=false, kwargs...)
-    sets === :rule && return default_sets(sys; symmetry=sym, nstates=nstates, L=L, unnatural=unnatural)
-    sets === :simple || throw(ArgumentError("sets must be :rule or :simple"))
-    sysi, _, π = orient(sys, nothing, sym; io=devnull)
-    (es=permute(default_exponents(sysi), _inverse(π)), rule=:simple, inrange=false)
 end
 
 # The default log variable stays ln(r₁+r₂) (one-dimensional kernels for any exponents); ln(r₁+r₂+r₁₂) changes the function

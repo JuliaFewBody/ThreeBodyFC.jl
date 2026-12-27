@@ -255,54 +255,30 @@ With `grow=true` a missing target set is added to `es` (generation); with `false
 """
 function apply_H(hd::HamiltonianData{T}, es::ExponentSets, key::Key; grow::Bool=false,
                  potential_only::Bool=false) where {T}
-    hd.split && return _apply_H_split(hd, es, key; grow=grow, potential_only=potential_only)
     A, B, C, d, j, k, a = key
-    m = (A, B, C, d, j)
-    out = Poly{T}()
+    # split log variables: monomials are Mono6 (A,B,C,d,R,j)
+    hd.split ? _apply_H((A, B, C, d, 0, j), hd, es, k, a, grow, potential_only) : _apply_H((A, B, C, d, j), hd, es, k, a, grow, potential_only)
+end
+function _apply_H(m::M, hd::HamiltonianData{T}, es::ExponentSets, k::Int, a::Int, grow::Bool, potential_only::Bool) where {M,T}
+    times(p) = ntuple(i -> i <= 3 ? m[i] + p[i] : m[i], Val(fieldcount(M)))
+    out = Dict{M,T}()
     nb = nothing
     if !potential_only
         lap1, lap2, mp = kinetic_terms(m, T(es.α[k]), T(es.β[k]), T(es.γ[k]), hd.βσ, T(es.η[k]), hd.w2)
         _addall!(out, lap1, -hd.invμ1 / 2)
         _addall!(out, lap2, -hd.invμ2 / 2)
         iszero(hd.invm3) || _addall!(out, mp, -hd.invm3)
-        hd.L > 0 && (nb = _angular_terms!(out, Poly{T}(m => one(T)), hd, T(es.α[k]), T(es.β[k]), T(es.γ[k]), a, T(es.η[k])))
+        hd.L > 0 && (nb = _angular_terms!(out, Dict{M,T}(m => one(T)), hd, T(es.α[k]), T(es.β[k]), T(es.γ[k]), a, T(es.η[k])))
     end
-    for ((p, q, s), c) in hd.power
-        _add!(out, (A + p, B + q, C + s, d, j), c)
+    for (p, c) in hd.power
+        _add!(out, times(p), c)
     end
-    res = Tuple{Mono,Int,Int,T}[(mm, k, a, c) for (mm, c) in out]
+    res = Tuple{M,Int,Int,T}[(mm, k, a, c) for (mm, c) in out]
     nb === nothing || for (aa, w) in nb, (mm, c) in w; push!(res, (mm, k, aa, c)); end
-    for ((p, q, s), mu, c) in hd.expo
+    for (p, mu, c) in hd.expo
         kk = grow ? shifted_set!(es, k, mu) : find_set(es, es.α[k] + mu[1], es.β[k] + mu[2], es.γ[k] + mu[3], es.η[k])
         kk == 0 && error("target exponent set missing (create it with grow=true during generation)")
-        push!(res, ((A + p, B + q, C + s, d, j), kk, a, c))
-    end
-    res
-end
-
-"H·φ for split log variables; monomials are Mono6 (A,B,C,d,R,j)."
-function _apply_H_split(hd::HamiltonianData{T}, es::ExponentSets, key::Key; grow::Bool=false,
-                        potential_only::Bool=false) where {T}
-    A, B, C, d, j, k, a = key
-    m = (A, B, C, d, 0, j)
-    out = Poly6{T}()
-    nb = nothing
-    if !potential_only
-        lap1, lap2, mp = kinetic_terms(m, T(es.α[k]), T(es.β[k]), T(es.γ[k]), hd.βσ, T(es.η[k]))
-        _addall!(out, lap1, -hd.invμ1 / 2)
-        _addall!(out, lap2, -hd.invμ2 / 2)
-        iszero(hd.invm3) || _addall!(out, mp, -hd.invm3)
-        hd.L > 0 && (nb = _angular_terms!(out, Poly6{T}(m => one(T)), hd, T(es.α[k]), T(es.β[k]), T(es.γ[k]), a, T(es.η[k])))
-    end
-    for ((p, q, s), c) in hd.power
-        _add!(out, (A + p, B + q, C + s, d, 0, j), c)
-    end
-    res = Tuple{Mono6,Int,Int,T}[(mm, k, a, c) for (mm, c) in out]
-    nb === nothing || for (aa, w) in nb, (mm, c) in w; push!(res, (mm, k, aa, c)); end
-    for ((p, q, s), mu, c) in hd.expo
-        kk = grow ? shifted_set!(es, k, mu) : find_set(es, es.α[k] + mu[1], es.β[k] + mu[2], es.γ[k] + mu[3], es.η[k])
-        kk == 0 && error("target exponent set missing (create it with grow=true during generation)")
-        push!(res, ((A + p, B + q, C + s, d, 0, j), kk, a, c))
+        push!(res, (times(p), kk, a, c))
     end
     res
 end

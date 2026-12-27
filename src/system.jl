@@ -57,8 +57,7 @@ function coulomb(q1, q2, q3)
     p(a, b) = _strmul(string(a), string(b))
     [PowerTerm(p(q1, q3), (-1, 0, 0)), PowerTerm(p(q2, q3), (0, -1, 0)), PowerTerm(p(q1, q2), (0, 0, -1))]
 end
-_strmul(a::String, b::String) = (r = _parse_rat(a) * _parse_rat(b); denominator(r) == 1 ? string(numerator(r)) : string(numerator(r), "/", denominator(r)))
-_parse_rat(s::String) = occursin('/', s) ? (x = split(s, '/'); parse(BigInt, x[1]) // parse(BigInt, x[2])) : parse(BigInt, s) // 1
+_strmul(a::String, b::String) = (r = _rat(a) * _rat(b); denominator(r) == 1 ? string(numerator(r)) : string(numerator(r), "/", denominator(r)))
 
 """
     exact(T, s) -> T
@@ -93,4 +92,25 @@ function describe(io::IO, sys::ThreeBody)
                     " · exp(-", t.mu[1], " r1 - ", t.mu[2], " r2 - ", t.mu[3], " r12)")
         end
     end
+end
+
+# Decimal, fraction or "Inf" strings as rationals (so "1" and "1.0" are the same mass); nothing for Inf
+function _rat(s::AbstractString)
+    s = strip(s)
+    s == "Inf" && return nothing
+    occursin('/', s) && return (x = split(s, '/'); _rat(x[1]) // _rat(x[2]))
+    m = match(r"^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$", s)
+    m === nothing && throw(ArgumentError("not a number: $s"))
+    frac = something(m[3], "")
+    v = parse(BigInt, string(m[2], frac, isempty(m[2]) && isempty(frac) ? "0" : "")) // big(10)^length(frac)
+    m[4] === nothing || (e = parse(Int, m[4]); v *= e >= 0 ? big(10)^e : 1 // big(10)^(-e))
+    m[1] == "-" ? -v : v
+end
+
+"Whether H is invariant under 1 ↔ 2 (masses and terms compared by value, not by spelling)."
+function _exchange_invariant(sys::ThreeBody)
+    _rat(sys.masses[1]) == _rat(sys.masses[2]) || return false
+    key(t, sw) = (t isa ExpTerm, _rat(t.c), sw ? (t.pow[2], t.pow[1], t.pow[3]) : t.pow,
+                  t isa ExpTerm ? (sw ? (t.mu[2], t.mu[1], t.mu[3]) : t.mu) : (0.0, 0.0, 0.0))
+    sort(map(t -> key(t, false), sys.terms)) == sort(map(t -> key(t, true), sys.terms))
 end

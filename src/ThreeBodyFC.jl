@@ -26,6 +26,7 @@ include("space.jl")
 include("hamiltonian.jl")
 include("generate.jl")
 include("partialwave.jl")      # exchange-mirror pairs for L ≥ 1 by partial waves (used by assemble.jl)
+include("runtime.jl")
 include("assemble.jl")
 include("symmetry.jl")
 include("dependence.jl")
@@ -37,9 +38,10 @@ using .Observables: Observable, DistancePower, TotalEnergy, KineticEnergy, Poten
     distribution, expectation_quad, InverseSquare, DrachmanDelta12, DrachmanDelta, KineticQuad, PairAxis, quad_type, P4, LaplacianProduct,
     EnergyMinusVSquared, Retardation, ArakiSucherPart, QTerm, LDot, LTensor, Uehling, relativistic_correction, araki_sucher, breit_pauli,
     fine_structure, spin_hamiltonian, isinf_mass
+include("rules.jl")           # exponent sets from the system alone
+include("output.jl")
 include("driver.jl")
 include("autoexp.jl")
-include("output.jl")
 include("bethe.jl")
 include("qed.jl")             # leading mα⁵ QED for general three-body systems (uses the current weights of bethe.jl)
 include("complexscale.jl")    # complex rotation (resonances), through the on_matrices hook of run_fc
