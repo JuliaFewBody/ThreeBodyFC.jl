@@ -42,6 +42,11 @@ run_fc(ThreeBody(("1836.152673426", "1836.152673426", "1"), coulomb(1, 1, -1)), 
        component_stages = n -> (n, n - 1, min(2, n - 1)))
 ```
 
+`stage_offsets` gives single exponent sets more stages, also together with `component_stages`. With several Gaussian sets along the
+internuclear distance, the sets where the nuclear wave function oscillates most need the most functions. For H₂⁺ at `L = 4`, one more stage for
+the innermost Gaussian set alone (`stage_offsets = [1, 0, 0, …]`) takes 7 % more functions at stage 5 and gives 91–96 % of the decrease
+in energy that stage 6 brings with 41 % more (v = 0–17).
+
 ## Main functions
 
 | | |

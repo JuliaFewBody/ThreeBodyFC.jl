@@ -79,8 +79,8 @@ _stage_range(stages) = (0 in stages ? 0 : 1):maximum(stages)
 function _set_parents(es::ExponentSets, nes0::Int)
     par = zeros(Int, length(es))
     for i in 1:length(es)
-        j = findfirst(k -> (es.α[k], es.β[k], es.γ[k]) == (es.α[i], es.β[i], es.γ[i]) ||
-                           (es.β[k], es.α[k], es.γ[k]) == (es.α[i], es.β[i], es.γ[i]), 1:nes0)
+        j = findfirst(k -> (es.α[k], es.β[k], es.γ[k], es.η[k]) == (es.α[i], es.β[i], es.γ[i], es.η[i]) ||
+                           (es.β[k], es.α[k], es.γ[k], es.η[k]) == (es.α[i], es.β[i], es.γ[i], es.η[i]), 1:nes0)
         j === nothing && throw(ArgumentError("stage_offsets: the generated set $((es.α[i], es.β[i], es.γ[i])) is not the exchange image of an original set"))
         par[i] = j
     end
@@ -97,9 +97,20 @@ function _stage_basis(rule, hd, es, gen, n, symmetry)
     b, b
 end
 
-_check_component_stages(L, stage_offsets, seed_components) =
+_check_component_stages(L, seed_components) =
     L < 1 ? throw(ArgumentError("component_stages requires L ≥ 1")) :
-    stage_offsets !== nothing || seed_components !== nothing ? throw(ArgumentError("component_stages cannot be combined with stage_offsets or seed_components")) : nothing
+    seed_components !== nothing ? throw(ArgumentError("component_stages cannot be combined with seed_components")) : nothing
+function _check_stage_offsets(offsets, nes0::Int, stages)
+    length(offsets) == nes0 || throw(ArgumentError("stage_offsets has length $(length(offsets)), but there are $nes0 sets"))
+    all(>=(0), offsets) || throw(ArgumentError("stage_offsets must be ≥ 0"))
+    0 in stages && throw(ArgumentError("stage_offsets requires stages without 0"))
+    nothing
+end
+# Functions of stage n with set k taken from stage n + offsets[k]; `chain` holds the stages generated so far.
+function _offset_basis(chain, es, nes0::Int, n::Int, offsets)
+    par = _set_parents(es, nes0)
+    Key[t for k in 1:nes0 for t in chain[n + offsets[k]] if par[t[6]] == k]
+end
 "Stages of the components W_0..W_L (L: the largest component index) at stage n (−1: no functions)."
 function _component_stages(f, n::Int, L::Int)
     s = collect(Int, f(n)); length(s) <= L + 1 || (s = s[1:L+1])
@@ -107,14 +118,14 @@ function _component_stages(f, n::Int, L::Int)
     [s; fill(-1, L + 1 - length(s))]
 end
 # The functions of W_k are those of stage s_k: the generated keys without their component (every component gets the same ones).
-# `chain[m]` keeps stage m, because later stages drop dependent keys.
-function _component_basis!(chain, f, rule, hd, es, gen, ngen::Int, n::Int, symmetry)
+# `chain[m]` keeps stage m, because later stages drop dependent keys. With `offsets`, set j of W_k is that of stage s_k + offsets[j].
+function _component_basis!(chain, f, rule, hd, es, gen, ngen::Int, n::Int, symmetry, offsets=nothing, nes0::Int=length(es))
     st = _component_stages(f, n, _maxcomp(hd))
     if !haskey(chain, 0); _, b = _stage_basis(rule, hd, es, gen, 0, symmetry); chain[0] = b; end
-    while ngen < maximum(st)
+    while ngen < maximum(st) + (offsets === nothing ? 0 : maximum(offsets))
         ngen += 1; gen, chain[ngen] = _stage_basis(rule, hd, es, gen, ngen, symmetry)
     end
-    space(s) = unique!(sort!([t[1:6] for t in chain[s]]))
+    space(s) = unique!(sort!([t[1:6] for t in (offsets === nothing ? chain[s] : _offset_basis(chain, es, nes0, s, offsets))]))
     sort!(Key[(t..., k - 1) for k in eachindex(st) if st[k] >= 0 for t in space(st[k])]), gen, ngen
 end
 
@@ -159,6 +170,7 @@ stages n (number of FC iterations) to solve; the result is a vector of `StageRes
   `StageResult.basis` has k in the place of a.
 - `stage_offsets` (default none): set k uses the functions of stage n + stage_offsets[k] (non-negative integers, one per set), which
   distributes the basis over the sets and changes the function space. Sets added by generation may only be exchange images.
+  With `component_stages`, set j of component W_k uses stage s_k + stage_offsets[j].
 - `on_matrices`: function called with the matrices and basis of each stage as a NamedTuple (used by `complex_rotation`).
 - `packed` (default: true for WideFloat and BigFloat): assemble and solve with packed lower triangles (`WidePacked`, `SymPacked`; 1/3 to 3/8 of the
   memory).
@@ -202,7 +214,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     isone(logvar.w2) || L == 0 || throw(ArgumentError("w₂ ≠ 1 requires L = 0"))
     check_exponents(es)
     body = component_stages !== nothing
-    body && _check_component_stages(L, stage_offsets, seed_components)
+    body && _check_component_stages(L, seed_components)
     hd = HamiltonianData(sys, logvar, T; L=L, unnatural=unnatural, body=body)
     xsym = _component_symmetry(symmetry, hd); Lc = _mirror(hd)
     bw = binary_warning(es; shifts=[m for (_, m, _) in hd.expo])
@@ -291,14 +303,12 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
     # stage_offsets: set k uses the functions of stage n + offsets[k]; the generation chain runs max(offsets) stages ahead
     nes0 = length(es); chain = Dict{Int,Vector{Key}}(); ngen = 0
     if stage_offsets !== nothing
-        length(stage_offsets) == nes0 || throw(ArgumentError("stage_offsets has length $(length(stage_offsets)), but there are $nes0 sets"))
-        all(>=(0), stage_offsets) || throw(ArgumentError("stage_offsets must be ≥ 0"))
-        0 in stages && throw(ArgumentError("stage_offsets requires stages without 0"))
+        _check_stage_offsets(stage_offsets, nes0, stages)
         println(io, "stage_offsets=", collect(stage_offsets), " (set k uses stage n + offsets[k]; the function space differs from plain FC)"); flush(io)
     end
     for n in _stage_range(stages)
         if body
-            basis, gen, ngen = _component_basis!(chain, component_stages, rule, hdgen, es, gen, ngen, n, symmetry)
+            basis, gen, ngen = _component_basis!(chain, component_stages, rule, hdgen, es, gen, ngen, n, symmetry, stage_offsets, nes0)
         elseif stage_offsets === nothing
             gen, basis = _stage_basis(rule, hdgen, es, gen, n, symmetry)
         else
@@ -306,8 +316,7 @@ function _run_fc(::Type{T}, sys::ThreeBody, es0::ExponentSets;
                 ngen += 1
                 gen, chain[ngen] = _stage_basis(rule, hdgen, es, gen, ngen, symmetry)
             end
-            par = _set_parents(es, nes0)
-            basis = Key[t for k in 1:nes0 for t in chain[n + stage_offsets[k]] if par[t[6]] == k]
+            basis = _offset_basis(chain, es, nes0, n, stage_offsets)
         end
         basis = _prefix_order(ordprev, basis); ordprev = basis      # previous functions first, in their previous order
         iswarm = n in warm
@@ -686,16 +695,24 @@ Only generate the bases and return M per stage (and the dense H, S memory). No a
 """
 function count_basis(sys::ThreeBody, es0::ExponentSets; stages=1:5, T::Type=Wide256,
                      rule::FCRule=FCRule(), logvar::LogVariable=LogVariable(),
-                     symmetry::Symmetry=NoSymmetry(), io::IO=stdout, L::Int=0, unnatural::Bool=false, component_stages=nothing)
+                     symmetry::Symmetry=NoSymmetry(), io::IO=stdout, L::Int=0, unnatural::Bool=false, component_stages=nothing, stage_offsets=nothing)
     sys, es0, _ = orient(sys, es0, symmetry; io=io)
     es = copy(es0)
     hd = _generation_hamiltonian(sys, logvar, HamiltonianData(sys, logvar, T; L=L, unnatural=unnatural), T)
     bytes = T === BigFloat ? 16 + 8 * cld(precision(BigFloat), 64) + 40 : sizeof(T)
-    body = component_stages !== nothing; body && _check_component_stages(L, nothing, nothing)
+    body = component_stages !== nothing; body && _check_component_stages(L, nothing)
+    nes0 = length(es); stage_offsets === nothing || _check_stage_offsets(stage_offsets, nes0, stages)
     gen = seed_basis(rule, es, body ? (0:_maxcomp(hd)) : _seed_comps(symmetry, _maxcomp(hd))); chain = Dict{Int,Vector{Key}}(); ngen = 0
     out = NamedTuple[]
     for n in _stage_range(stages)
-        body ? ((basis, gen, ngen) = _component_basis!(chain, component_stages, rule, hd, es, gen, ngen, n, symmetry)) : ((gen, basis) = _stage_basis(rule, hd, es, gen, n, symmetry))
+        if body
+            basis, gen, ngen = _component_basis!(chain, component_stages, rule, hd, es, gen, ngen, n, symmetry, stage_offsets, nes0)
+        elseif stage_offsets === nothing
+            gen, basis = _stage_basis(rule, hd, es, gen, n, symmetry)
+        else
+            while ngen < n + maximum(stage_offsets); ngen += 1; gen, chain[ngen] = _stage_basis(rule, hd, es, gen, ngen, symmetry); end
+            basis = _offset_basis(chain, es, nes0, n, stage_offsets)
+        end
         n in stages || continue
         M = length(basis)
         gb = 2 * M^2 * bytes / 1e9

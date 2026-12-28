@@ -1273,6 +1273,11 @@ end
     one = run_fc(sys, es; stages=2:2, stage_offsets=[1, 0], kw...)[end]
     @test m(plain[2]) < m(one) < m(plain[3]) && plain[3].E < one.E < plain[2].E
     @test_throws ArgumentError run_fc(sys, es; stages=1:1, stage_offsets=[1], kw...)
+    ck = (; symmetry=kw.symmetry, rule=get(kw, :rule, FCRule()), io=devnull)
+    @test count_basis(sys, es; stages=2:2, stage_offsets=[1, 0], ck...)[1].M == one.M
+    # sets that differ only in η keep their own offsets
+    eg = binary_exponents(ExponentSets([0.7, 0.7], [0.7, 0.7], [-1.0, -1.0]; η=[0.5, 1.5]))
+    @test ThreeBodyFC._set_parents(eg, 2) == [1, 2]
 end
 
 @ts "component_stages for unnatural parity (W_k = (z₁u₂ − z₂u₁) R^{L−1−k} ρ^k)" begin
@@ -1320,6 +1325,20 @@ end
     end
     @test ThreeBodyFC.Angular.body_weight(3, 0, 0, (1 // 3, 2 // 3))[1][1] == (0, 0, 6) && length(ThreeBodyFC.Angular.body_weight(3, 0, 0, (1 // 3, 2 // 3))) == 1
     he = ThreeBody(("1", "1", "Inf"), coulomb(-1, -1, 2)); e1 = ExponentSets([2.0], [2.0], [0.0])
+    # with stage_offsets, set j of W_k uses stage s_k + offsets[j]
+    for (ms, L) in ((("5", "9", "1"), 2), (("7", "7", "1"), 1))
+        sys = ThreeBody(ms, coulomb(1, 1, -1)); sym = ms[1] == ms[2] ? Exchange(iseven(L) ? 1 : -1) : NoSymmetry()
+        ck = (; L=L, symmetry=sym, rule=FCRule(seeds=[(0, 0, 0, 0, 0)], jmax=0), io=devnull); kw = (; T=Wide512, threshold=nothing, ck...)
+        g = n -> ntuple(k -> max(n - k + 1, 1), L + 1)
+        base = run_fc(sys, es; stages=1:2, component_stages=g, kw...); same = run_fc(sys, es; stages=2:2, component_stages=g, stage_offsets=[0, 0], kw...)[end]
+        @test same.basis == base[2].basis || Set(same.basis) == Set(base[2].basis)
+        up = run_fc(sys, es; stages=1:1, component_stages=g, stage_offsets=[1, 1], kw...)[end]
+        ref = run_fc(sys, es; stages=1:1, component_stages=n -> g(n) .+ 1, kw...)[end]
+        @test Set(up.basis) == Set(ref.basis) && abs(up.E - ref.E) < 1e-130
+        one = run_fc(sys, es; stages=1:1, component_stages=g, stage_offsets=[1, 0], kw...)[end]
+        @test m(base[1]) < m(one) < m(up) && up.E < one.E < base[1].E
+        @test count_basis(sys, es; stages=1:1, component_stages=g, stage_offsets=[1, 0], ck...)[1].M == one.M
+    end
     @test_throws ArgumentError run_fc(he, e1; stages=1:1, component_stages=n -> (n,), io=devnull)
     @test_throws ArgumentError run_fc(he, e1; stages=1:1, L=1, component_stages=n -> (n,), seed_components=0:1, io=devnull)
     @test_throws ArgumentError run_fc(he, e1; stages=1:1, L=1, component_stages=n -> (-1,), io=devnull)
